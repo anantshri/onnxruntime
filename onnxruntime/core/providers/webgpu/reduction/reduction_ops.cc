@@ -296,17 +296,94 @@ Status ReduceNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
 }
 
 Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& input = shader.AddInput("_A", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
-  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const bool is_arg_max = reduce_op_type_ == ReduceOpType::ArgMax ||
+                          reduce_op_type_ == ReduceOpType::ArgMax_select_last_index;
+  const bool is_arg_min = reduce_op_type_ == ReduceOpType::ArgMin ||
+                          reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
+  const bool is_arg_reduce = is_arg_max || is_arg_min;
+  const bool select_last_index = reduce_op_type_ == ReduceOpType::ArgMax_select_last_index ||
+                                 reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
   const bool is_log_sum_exp = reduce_op_type_ == ReduceOpType::LogSumExp;
   // f16 is accumulated in f32 so sums, sums of squares and products don't overflow f16's range.
   const bool accumulate_in_f32 = is_log_sum_exp || Outputs()[0].var_type == ProgramVariableDataType::Float16;
+  const auto usage = ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
+                     ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias;
+  const auto& input = shader.AddInput("_A", usage);
+  const auto& output = shader.AddOutput("output", usage);
+  // Arg reductions compare input values but produce indices; f16 inputs are promoted so the
+  // comparator runs in f32.
+  const char* shared_type = accumulate_in_f32 ? "f32" : "output_value_t";
+  if (is_arg_reduce) {
+    shared_type = "_A_value_t";
+    if (Inputs()[0].var_type == ProgramVariableDataType::Float16) {
+      shared_type = "f32";
+    }
+  }
   shader.AdditionalImplementation()
       << "alias acc_t = " << (accumulate_in_f32 ? "f32" : "output_value_t") << ";\n"
-      << "var<workgroup> aBestValues : array<acc_t, " << workgroup_size_ << ">;\n\n"
+      << "var<workgroup> aBestValues : array<" << (is_arg_reduce ? shared_type : "acc_t") << ", "
+      << workgroup_size_ << ">;\n\n"
       << "fn DIV_CEIL(a : u32, b : u32) -> u32 {\n"
       << "  return ((a - 1u) / b + 1u);\n"
       << "}\n";
+
+  if (is_arg_reduce) {
+    shader.AdditionalImplementation()
+        << "var<workgroup> aBestIndices : array<u32, " << workgroup_size_ << ">;\n"
+        << "fn is_nan(value: f32) -> bool {\n"
+        << "  return (bitcast<u32>(value) & 0x7fffffffu) > 0x7f800000u;\n"
+        << "}\n"
+        << "fn prefer(candidate: f32, index: u32, best: f32, best_index: u32) -> bool {\n"
+        << "  return !is_nan(candidate) && !is_nan(best) &&\n"
+        << "      (candidate " << (is_arg_max ? ">" : "<") << " best ||\n"
+        << "       (candidate == best && index " << (select_last_index ? ">" : "<") << " best_index));\n"
+        << "}\n";
+    // Seed every lane from the first element: a leading NaN stays the incumbent,
+    // while later NaNs are ignored. Explicit indices preserve ties across lanes.
+    shader.MainFunctionBody()
+        << "let outputIndex = workgroup_idx;\n"
+        << "if (outputIndex >= uniforms.outputSize) { return; }\n"
+        << "let offset = outputIndex * uniforms.reduceSize;\n"
+        << "var bestIndex = 0u;\n"
+        << "var bestValue = " << shared_type << "(" << input.GetByOffset("offset") << ");\n"
+        << "let length = uniforms.reduceSize;\n"
+        << "for (var k = local_idx; k < length; k += " << workgroup_size_ << ") {\n"
+        << "  let candidate = " << shared_type << "(" << input.GetByOffset("offset + k") << ");\n"
+        << "  let candidateIndex = k;\n"
+        << "  if (prefer(candidate, candidateIndex, bestValue, bestIndex)) {\n"
+        << "    bestValue = candidate;\n"
+        << "    bestIndex = candidateIndex;\n"
+        << "  }\n"
+        << "}\n"
+        << "aBestValues[local_idx] = bestValue;\n"
+        << "aBestIndices[local_idx] = bestIndex;\n"
+        << "workgroupBarrier();\n"
+        // Arg dispatch fills a power-of-two workgroup; keep the tree bounds constant.
+        << "for (var interval = " << workgroup_size_ / 2 << "u; interval > 0u; interval >>= 1u) {\n"
+        << "  if (local_idx < interval) {\n"
+        << "    let candidate = aBestValues[local_idx + interval];\n"
+        << "    let candidateIndex = aBestIndices[local_idx + interval];\n"
+        << "    if (prefer(candidate, candidateIndex, bestValue, bestIndex)) {\n"
+        << "      bestValue = candidate;\n"
+        << "      bestIndex = candidateIndex;\n"
+        << "    }\n"
+        << "    aBestValues[local_idx] = bestValue;\n"
+        << "    aBestIndices[local_idx] = bestIndex;\n"
+        << "  }\n"
+        << "  workgroupBarrier();\n"
+        << "}\n"
+        << "if (local_idx == 0) {\n"
+        << "  let outputValue = output_value_t(bestIndex);\n"
+        << "  " << output.SetByOffset("outputIndex", "outputValue") << ";\n";
+    if (Outputs().size() > 1) {
+      ORT_ENFORCE(is_arg_reduce && Outputs().size() == 2, "Only arg reductions support an additional value output");
+      const auto& values = shader.AddOutput("values", usage);
+      shader.MainFunctionBody() << values.SetByOffset("outputIndex", input.GetByOffset("offset + bestIndex")) << ";\n";
+    }
+    shader.MainFunctionBody() << "}\n";
+    return Status::OK();
+  }
 
   // Tree-reduces each invocation's bestValue across the workgroup. Afterwards aBestValues[0] holds
   // the result and is visible to every invocation.
@@ -475,6 +552,23 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
       break;
     }
   }
+  // Short rows can already expose enough parallelism across outputs; avoid the
+  // per-row workgroup and barrier overhead until the reduction is long enough.
+  constexpr size_t kArgMinMaxMinReduceSize = 256;
+  constexpr uint32_t kArgMinMaxWorkgroupSize = 128;
+  static_assert(kArgMinMaxWorkgroupSize > 0 && kArgMinMaxMinReduceSize >= kArgMinMaxWorkgroupSize &&
+                (kArgMinMaxWorkgroupSize & (kArgMinMaxWorkgroupSize - 1)) == 0);
+  if (add_suffix && are_axes_innermost && input_tensor->IsDataType<float>() &&
+      !is_input_empty && reduce_size >= kArgMinMaxMinReduceSize) {
+    ReduceSharedProgram program(name_ + "Shared", reduce_op_type, kArgMinMaxWorkgroupSize);
+    program.CacheHint(select_last_index_)
+        .AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank})
+        .AddOutput({context.Output(0, output_shape), ProgramTensorMetadataDependency::TypeAndRank})
+        .SetWorkgroupSize(kArgMinMaxWorkgroupSize)
+        .SetDispatchGroupSize(static_cast<uint32_t>(output_size))
+        .AddUniformVariables({{static_cast<uint32_t>(reduce_size)}, {static_cast<uint32_t>(output_size)}});
+    return context.RunProgram(program);
+  }
   bool use_naive_reduction = name_ == "ArgMin" || name_ == "ArgMax" || (reduce_size < 32 && output_size > 1024) ||
                              (!are_axes_innermost && reduce_size <= kReduceNaiveMaxReduceSize &&
                               output_size > kReduceNaiveMinOutputSize) ||
@@ -542,7 +636,7 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
         .AddOutput({context.Output(0, output_shape), ProgramTensorMetadataDependency::TypeAndRank})
         .SetDispatchGroupSize(static_cast<uint32_t>(output_size))
         .SetWorkgroupSize(workgroup_size)
-        .AddUniformVariable({static_cast<uint32_t>(reduce_size)});
+        .AddUniformVariables({{static_cast<uint32_t>(reduce_size)}, {static_cast<uint32_t>(output_size)}});
     return context.RunProgram(program);
   }
 }
