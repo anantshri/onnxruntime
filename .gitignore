@@ -198,3 +198,8 @@ Package.resolved
 .build/
 .swiftpm/
 repros/
+
+# Local benchmarking: model weights, ORT artifacts, and toolchains stay out of git
+bench/models/
+bench/ort-opt/
+.tools/
