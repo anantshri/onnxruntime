@@ -23,6 +23,73 @@
 * **Plugin EP repositories**:
   - ONNX Runtime QNN Plugin EP: [onnxruntime/onnxruntime-qnn](https://github.com/onnxruntime/onnxruntime-qnn)
 
+## Branch `optimization-14-dec-2026`: WebGPU on-device LLM decode optimizations
+
+This branch carries performance work targeting **on-device browser LLM
+inference** through the native WebGPU execution provider — the stack used by
+[3ptracer's chat page](https://cyfinoid.github.io/3ptracer/chat.html)
+(transformers.js → `onnxruntime-web/webgpu`) with SmolLM2-360M, MiniCPM5-1B
+and Spark-X2.6-1.7B. All WebGPU perf work follows
+[`docs/JSEP_Deprecation.md`](docs/JSEP_Deprecation.md): it lives in the
+native WebGPU EP (`onnxruntime/core/providers/webgpu/`,
+`onnxruntime/contrib_ops/webgpu/`), not the deprecated JSEP path.
+
+### Upstream PRs cherry-picked into this branch
+
+These are **cherry-picks of open upstream proposals** (microsoft/onnxruntime),
+not merges — the PR references below are the provenance of record; review and
+land them upstream first where possible.
+
+| Upstream PR | Title | Author | Porting notes |
+|---|---|---|---|
+| [microsoft/onnxruntime#33712](https://github.com/microsoft/onnxruntime/pull/33712) | [WebGPU] ArgMin/ArgMax optimizations | @xenova | Re-ported onto the current `ReduceSharedProgram` (upstream branch predates the LogSumExp/`acc_t` refactor); arg-reduce path integrated with f16 promotion and a two-output (values+indices) extension |
+| [microsoft/onnxruntime#33810](https://github.com/microsoft/onnxruntime/pull/33810) | [🤗 WebGPU] TopK optimizations when k=1 | @xenova | Stacks on #33712; single arg-reduce dispatch replaces the multi-kernel bitonic sort |
+| [microsoft/onnxruntime#33628](https://github.com/microsoft/onnxruntime/pull/33628) | WebGPU: Enable small-M SIMT MatMulNBits for large INT4 projections | @aciddelgado | Applied as-is (gated to N,K ≥ 4096, f16 activations) |
+| [microsoft/onnxruntime#34011](https://github.com/microsoft/onnxruntime/pull/34011) | [WebGPU] Enable SimplifiedLayerNormFusion for the WebGPU EP | @dannyota | Applied as-is |
+| [microsoft/onnxruntime#34484](https://github.com/microsoft/onnxruntime/pull/34484) | [WebGPU] Share workgroups between short rows in SimplifiedLayerNormalization | @kylo5aby | Applied; test file updated for `BufferManager::Download` returning `[[nodiscard]]` Status (post-#34546 API) |
+| [microsoft/onnxruntime#34526](https://github.com/microsoft/onnxruntime/pull/34526) | [WebGPU] Extend MultiHeadAttentionFusion to 4D BNSH and B=1 SBNH SDPA | @divideconcept | Applied as-is |
+| [microsoft/onnxruntime#34525](https://github.com/microsoft/onnxruntime/pull/34525) | [WebGPU] FlashAttention zero-copy BNSH KV and NVIDIA dense prefill optimization | @divideconcept | Applied as-is |
+
+### Local changes on this branch
+
+| Commit | Change |
+|---|---|
+| `9a5b837b6e` | The seven-PR cherry-pick stack above |
+| `5995d0c255` | Benchmark harness (`bench/`) + #33628 dispatch wiring/tests recovery (swept into one commit) |
+| `e16d2cfe5c` | **New kernel:** `MatMulNBitsGEMV` (`onnxruntime/contrib_ops/webgpu/quantization/matmul_nbits_gemv.{h,cc}`) — decode-shaped (per-matrix rows M=1..4) int4 block-32 GEMV with f32 accumulation and f32/f16 activations, for the shape set that DP4A (requires `accuracy_level == 4`, absent from HF q4 exports) and SmallMSimt (requires N,K ≥ 4096) both exclude. Includes its gtests, the two clang-21 port fixes (`reduction_ops.cc` duplicated signature, `dispatch_normalization_test.cc` nodiscard Status), and the fast-mode A/B result |
+
+### Measured impact (Apple GPU, Chrome 158 / Metal, SmolLM2-360M q4f16, 2728-token prompt)
+
+| Metric | Released ORT | This branch | Δ |
+|---|---|---|---|
+| Decode (median of 3) | 23.0 tok/s | **47.2 tok/s** | **+105%** |
+| Decode avg step | 43–46 ms | 20–21 ms | tail latency halved |
+| Prefill (median) | 1373 tok/s | 1523 tok/s | ~unchanged (by design; prefill uses the WideTile path) |
+| Output correctness | — | q4/f32 A/B: byte-identical text vs released ORT; q4f16 diverges only through the GEMV's deliberate f32 accumulation | |
+
+### Reproducing
+
+```bash
+# native build with WebGPU EP (clang; gcc 15 trips pre-existing upstream false positives)
+CC=clang CXX=clang++ ./build.sh --config Release --parallel --use_webgpu --skip_tests --build_dir build/WebGPU
+
+# kernel tests on a GPU-less Linux box (Mesa lavapipe; MatMul-family excluded per
+# .github/skills/webgpu-local-testing — those validate on macOS Metal)
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json XDG_RUNTIME_DIR=/tmp/xdg \
+  ./build/WebGPU/Release/onnxruntime_provider_test --gtest_filter="*WebGpu*:*WebGPU*:-*MatMul*:*NCHWc*"
+
+# browser wasm artifact with the same kernels
+./build.sh --config Release --use_webgpu --build_wasm --build --target onnxruntime_webassembly --build_dir build/Wasm
+
+# benchmark: headless (SwiftShader) or interactive (real GPU)
+.venv/bin/python bench/run_bench.py --ort-opt --out bench/results.json   # headless A/B
+.venv/bin/python bench/serve.py                                          # then open http://127.0.0.1:<port>/chat.html?ort=opt
+```
+
+Model weights and built wasm artifacts are gitignored (`bench/models/`,
+`bench/ort-opt/`); see `logs/2026-12-14-webgpu-llm-decode-optimization.md`
+and `DETAILED_CHANGELOG.md` for the full audit trail.
+
 ## Releases
 
 The current release and past releases can be found here: https://github.com/microsoft/onnxruntime/releases.
