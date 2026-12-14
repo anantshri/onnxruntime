@@ -1,0 +1,62 @@
+{
+  "model": "Spark-X2.6 1.7B",
+  "repoId": "mohdmahmodi/Spark-X2.6-1.7B-ONNX-WebGPU",
+  "dtype": "q4f16",
+  "ortBuild": "branch (bench/ort-opt)",
+  "median": {
+    "prefillTps": 1052.37,
+    "decodeTps": 23.29
+  },
+  "runs": [
+    {
+      "run": 1,
+      "promptTokens": 2590,
+      "generatedTokens": 47,
+      "ttftMs": 2449.0,
+      "prefillTps": 1057.57,
+      "decodeMs": 1975.2,
+      "decodeTps": 23.29,
+      "avgStepMs": 42.94
+    },
+    {
+      "run": 2,
+      "promptTokens": 2590,
+      "generatedTokens": 47,
+      "ttftMs": 2461.1,
+      "prefillTps": 1052.37,
+      "decodeMs": 1799.2,
+      "decodeTps": 25.57,
+      "avgStepMs": 39.11
+    },
+    {
+      "run": 3,
+      "promptTokens": 2590,
+      "generatedTokens": 47,
+      "ttftMs": 2656.9,
+      "prefillTps": 974.82,
+      "decodeMs": 1996.2,
+      "decodeTps": 23.04,
+      "avgStepMs": 43.4
+    }
+  ],
+  "generatedText": "We need answer based on tool data. Need parse. We have domain example.com stats totalSubdomains 40 totalServices 12. Findings list 40 subdomains each with vendor, ips, ports, asn, country. Need determine which vendor hosts most subdomains. Vendors: AWS appears many: host0, host5, host10, host15, host20, host25, host30,",
+  "env": {
+    "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 OPR/141.0.0.0",
+    "isSecureContext": true,
+    "dtype": "q4f16",
+    "localWeights": true,
+    "tjsVersion": "4.3.2",
+    "proxy": false,
+    "adapterFeatures": [
+      "shader-f16",
+      "subgroups",
+      "subgroup-size-control",
+      "timestamp-query",
+      "core-features-and-limits",
+      "float32-filterable",
+      "primitive-index"
+    ],
+    "wasmPaths": "http://localhost:8000/bench/ort-opt/"
+  },
+  "source": "user-reported browser run, transcribed 2026-12-14"
+}

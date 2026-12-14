@@ -12,7 +12,7 @@
 </style>
 </head>
 <body>
-<h1>ONNX Runtime Web — SmolLM2-360M chat perf bench</h1>
+<h1>ONNX Runtime Web — <span id="benchModelTitle"></span> chat perf bench</h1>
 <div id="status">starting…</div>
 <div id="chips"></div>
 <pre id="results">no results yet</pre>
@@ -50,6 +50,7 @@ const MODELS = {
 const FAST = new URLSearchParams(location.search).get('fast') === '1';
 // ids: smollm2-360m (default), lfm25-350m, minicpm5-1b, sparkx26-1.7b
 const MODEL = MODELS[new URLSearchParams(location.search).get('model')] || MODELS['smollm2-360m'];
+document.getElementById('benchModelTitle').textContent = MODEL.label;
 
 const statusEl = document.getElementById('status');
 const chipsEl = document.getElementById('chips');
