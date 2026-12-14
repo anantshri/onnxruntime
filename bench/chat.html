@@ -29,6 +29,10 @@ const MODELS = {
   'minicpm5-1b': {
     label: 'MiniCPM5 1B',
     repoId: 'Mike0021/MiniCPM5-1B-ONNX-Web',
+    // vendored under a distinct path: the original URL set is poisoned in
+    // browser caches (tokenizer_config.json without a chat template), so
+    // every MiniCPM5 file is served from a path no cache has seen.
+    pathId: 'minicpm5-v2',
     dtypeF16: 'q4',
     dtypeFallback: 'q4',
   },
@@ -122,18 +126,29 @@ async function main() {
   const tjsImportStart = performance.now();
   const { pipeline, TextStreamer, env } = await import(
     'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2');
+  if (MODEL === MODELS['minicpm5-1b']) {
+    // The upstream repo's tokenizer_config.json lacked a chat template; our
+    // vendored copy fixes it, but the browser may hold the old file in the
+    // default transformers cache. A fresh cache namespace guarantees the
+    // fixed file (and then the weights) load once under the new key.
+    env.cacheKey = 'transformers-cache-minicpm5-fixed';
+  }
   // Serve weights from this origin when the bench server is hosting us
   // (bench/models/ mirrors the HF hub layout); otherwise fall back to the
-  // HF CDN so the page also works from any other hosting.
+  // HF CDN so the page also works from any other hosting. A model may
+  // override its path segment (pathId) to cache-bust a poisoned URL set.
   const localBase = location.origin + location.pathname.replace(/chat\.html.*$/, '');
   const probe = await fetch(localBase + 'models/HuggingFaceTB/SmolLM2-360M-Instruct/resolve/main/config.json', { method: 'HEAD' });
   const localModels = LOCAL_MODELS && probe.ok;
   if (localModels) {
     env.remoteHost = localBase;
-    env.remotePathTemplate = 'models/{model}/resolve/{revision}/';
+    env.remotePathTemplate = 'models/' + (MODEL.pathId || MODEL.repoId) + '/resolve/{revision}/';
     env.allowLocalModels = true;
   }
   envInfo.localWeights = localModels;
+  if (MODEL === MODELS['minicpm5-1b'] && !localModels) {
+    addChip('MiniCPM5 needs the bench server (upstream repo ships no usable chat template)', 'bad');
+  }
   envInfo.tjsVersion = env.version;
   // ?ort=opt points the ORT wasm artifacts at our locally-built optimized
   // binaries (bench/ort-opt/); default = the CDN binaries transformers.js pins.

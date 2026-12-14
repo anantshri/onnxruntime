@@ -1,0 +1,62 @@
+{
+  "model": "MiniCPM5 1B",
+  "repoId": "Mike0021/MiniCPM5-1B-ONNX-Web",
+  "dtype": "q4",
+  "ortBuild": "branch (bench/ort-opt)",
+  "median": {
+    "prefillTps": 531.21,
+    "decodeTps": 12.75
+  },
+  "runs": [
+    {
+      "run": 1,
+      "promptTokens": 1983,
+      "generatedTokens": 64,
+      "ttftMs": 3853.9,
+      "prefillTps": 514.54,
+      "decodeMs": 4872.1,
+      "decodeTps": 12.93,
+      "avgStepMs": 77.33
+    },
+    {
+      "run": 2,
+      "promptTokens": 1983,
+      "generatedTokens": 64,
+      "ttftMs": 3733.0,
+      "prefillTps": 531.21,
+      "decodeMs": 5514.6,
+      "decodeTps": 11.42,
+      "avgStepMs": 87.53
+    },
+    {
+      "run": 3,
+      "promptTokens": 1983,
+      "generatedTokens": 64,
+      "ttftMs": 3096.0,
+      "prefillTps": 640.5,
+      "decodeMs": 4942.2,
+      "decodeTps": 12.75,
+      "avgStepMs": 78.45
+    }
+  ],
+  "generatedText": "<think>\nFirst, I need to answer the question strictly based on tool data. The user is asking about which vendor hosts the most subdomains and what are the high-risk findings. I must use only the JSON object with exactly one key: {\"action\":\"tool\",\"tool\":\"<tool name>\",\"args\":{...}}. I cannot invent records.\\n\\nNow, looking at the available tools, I see \"getSubdomains\" is listed with args schema {\"type\":\"object\"} for",
+  "env": {
+    "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 OPR/141.0.0.0",
+    "isSecureContext": true,
+    "dtype": "q4",
+    "localWeights": true,
+    "tjsVersion": "4.3.2",
+    "proxy": false,
+    "adapterFeatures": [
+      "shader-f16",
+      "subgroups",
+      "subgroup-size-control",
+      "timestamp-query",
+      "core-features-and-limits",
+      "float32-filterable",
+      "primitive-index"
+    ],
+    "wasmPaths": "http://localhost:8000/bench/ort-opt/"
+  },
+  "source": "user-reported browser run, transcribed 2026-12-14"
+}
