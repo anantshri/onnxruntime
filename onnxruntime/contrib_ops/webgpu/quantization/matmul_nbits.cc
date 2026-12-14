@@ -8,6 +8,7 @@
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_qlora.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_common.h"
+#include "contrib_ops/webgpu/quantization/matmul_nbits_gemv.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_small_m_simt.h"
 #include "contrib_ops/webgpu/quantization/subgroup_matrix_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
@@ -367,6 +368,10 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
 
   if (CanApplySmallMSimtMatMulNBits(a, N, K, block_size, nbits, has_weight_idx_indirect, override_M, context)) {
     return ApplySmallMSimtMatMulNBits(a, b, scales, zero_points, bias, N, K, weight_index, context, y);
+  }
+
+  if (CanApplyMatMulNBitsGEMV(a, N, K, block_size, nbits, has_weight_idx_indirect, override_M, context)) {
+    return ApplyMatMulNBitsGEMV(a, b, scales, zero_points, bias, N, K, weight_index, context, y);
   }
 
   // apple|intel - Experimental dawn support for subgroup matrix matmul.

@@ -770,10 +770,11 @@ TEST_F(WebGpuDispatchExecutionTest, LayerNormPreservesPaddingAfterNormalization)
     }
     program.AddOutput({&inv_std_dev, ProgramTensorMetadataDependency::None});
     ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, y_buffer.Get(), y_data));
-    Ep().BufferManager().Download(Ep().Recording(), mean_buffer.Get(), mean_data.data(),
-                                  mean_data.size() * sizeof(float));
-    Ep().BufferManager().Download(Ep().Recording(), inv_std_dev_buffer.Get(), inv_std_dev_data.data(),
-                                  inv_std_dev_data.size() * sizeof(float));
+    // BufferManager::Download returns Status since #34546; the PR predates that change.
+    ASSERT_STATUS_OK(Ep().BufferManager().Download(Ep().Recording(), mean_buffer.Get(), mean_data.data(),
+                                                   mean_data.size() * sizeof(float)));
+    ASSERT_STATUS_OK(Ep().BufferManager().Download(Ep().Recording(), inv_std_dev_buffer.Get(), inv_std_dev_data.data(),
+                                                   inv_std_dev_data.size() * sizeof(float)));
 
     for (uint32_t r = 0; r < norm_count; ++r) {
       double sum = 0.0;

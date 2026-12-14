@@ -296,7 +296,6 @@ Status ReduceNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
 }
 
 Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
-Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const bool is_arg_max = reduce_op_type_ == ReduceOpType::ArgMax ||
                           reduce_op_type_ == ReduceOpType::ArgMax_select_last_index;
   const bool is_arg_min = reduce_op_type_ == ReduceOpType::ArgMin ||
