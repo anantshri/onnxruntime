@@ -370,7 +370,10 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
     return ApplySmallMSimtMatMulNBits(a, b, scales, zero_points, bias, N, K, weight_index, context, y);
   }
 
-  if (CanApplyMatMulNBitsGEMV(a, N, K, block_size, nbits, has_weight_idx_indirect, override_M, context)) {
+  // GEMV does not add LoRA adapter contributions: exclude LoRA-fused calls
+  // (qlora up / qlora down / lora_b) so they reach adapter-aware kernels below.
+  if (!has_qlora_up && lora_b == nullptr && lora_a_transposed == nullptr &&
+      CanApplyMatMulNBitsGEMV(a, N, K, block_size, nbits, has_weight_idx_indirect, override_M, context)) {
     return ApplyMatMulNBitsGEMV(a, b, scales, zero_points, bias, N, K, weight_index, context, y);
   }
 
