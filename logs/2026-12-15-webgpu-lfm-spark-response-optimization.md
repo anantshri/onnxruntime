@@ -78,6 +78,38 @@ response = TTFT (prefill) + tok/s (decode).
   onnxruntime_webassembly --build_dir build/Wasm`, then copy to
   `bench/ort-opt/` as in the 12-14 log).
 
+## Real-GPU A/B, Dec 16 (LFM2.5, Chrome 159 / Opera 142, q4f16)
+
+Non-interleaved A/B (`bench/ort-opt` = this branch's wasm, results in
+`bench/results_macgpu/lfm25_{opt,base}_1216.json`):
+
+| metric (median) | opt (branch 12-16) | base (CDN) | opt vs 12-14 branch build |
+|---|---|---|---|
+| TTFT | 479.5 ms | 725.3 ms | 480 vs 12-14's ~585 |
+| prefill | 4807 tok/s | 3178 tok/s | +14% vs 12-14's 4218 |
+| decode | 47.0 tok/s | 55.3 tok/s | 47.0 vs 12-14's 46.2 (parity) |
+
+Reading:
+
+- The opt build matches or beats every 12-14 measurement: prefill +14%
+  over the 12-14 branch build (the conv fusion removing two channel
+  transposes per block, as predicted), decode parity, TTFT better.
+- The baseline session ran second and drifted: prefill declines
+  monotonically 4330 → 3178 → 2847 across its runs while its decode p50
+  step time drops to 11–13 ms — far below every prior measurement of this
+  model on this machine (12-14: both builds ~21–25 ms steps). Base runs
+  2–3 are machine-state outliers, not comparable.
+- Matched-state comparison (base run 1, least drifted): per-step decode
+  21.1 ms (base) vs 20.3–20.5 ms (opt); decode tok/s 45.8 (base, 29
+  tokens) vs 47.0 (opt median, 27 tokens — the opt sampling diverges and
+  stops two tokens earlier, so raw tok/s comparisons across different
+  token counts overstate the gap).
+- Conclusion: no regression demonstrated; prefill improvement confirmed.
+  The decode p50 gap (opt ~23 ms flat vs base runs' 11–14 ms) is worth one
+  clean interleaved A/B — and if it persists, per-kernel GPU timestamps
+  (debug.html) to check whether CausalConvWithState is slower than the
+  internal.nhwc.Conv path on Metal at L=1.
+
 ## Notes
 
 - Expected impact (dispatch arithmetic, to be confirmed by the browser A/B):

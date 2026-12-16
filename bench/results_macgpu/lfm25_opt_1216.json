@@ -1,0 +1,56 @@
+{
+  "model": "LFM2.5 350M",
+  "repoId": "onnx-community/LFM2.5-350M-ONNX",
+  "dtype": "q4f16",
+  "ortBuild": "branch 12-16 (bench/ort-opt)",
+  "median": {
+    "prefillTps": 4807.09,
+    "decodeTps": 47.03
+  },
+  "runs": [
+    {
+      "run": 1,
+      "promptTokens": 2305,
+      "generatedTokens": 27,
+      "ttftMs": 479.5,
+      "prefillTps": 4807.09,
+      "decodeMs": 599.1,
+      "decodeTps": 43.4,
+      "avgStepMs": 23.04,
+      "stepP50Ms": 24.2
+    },
+    {
+      "run": 2,
+      "promptTokens": 2305,
+      "generatedTokens": 27,
+      "ttftMs": 565.9,
+      "prefillTps": 4073.16,
+      "decodeMs": 552.8,
+      "decodeTps": 47.03,
+      "avgStepMs": 21.26,
+      "stepP50Ms": 23.0
+    },
+    {
+      "run": 3,
+      "promptTokens": 2305,
+      "generatedTokens": 27,
+      "ttftMs": 459.8,
+      "prefillTps": 5013.05,
+      "decodeMs": 547.3,
+      "decodeTps": 47.51,
+      "avgStepMs": 21.05,
+      "stepP50Ms": 22.9
+    }
+  ],
+  "generatedText": "{\"final\": \"AWS hosts the most subdomains, with 12 subdomains, and the high-risk findings are: host0.example.com (AWS, 93.184.0.0), host1.example.com (Cloudflare",
+  "env": {
+    "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 OPR/142.0.0.0",
+    "dtype": "q4f16",
+    "localWeights": true,
+    "tjsVersion": "4.3.2",
+    "proxy": false,
+    "wasmPaths": "http://127.0.0.1:18140/ort-opt/"
+  },
+  "source": "user-reported browser run, 2026-12-16 (transcribed)",
+  "note": "Non-interleaved A/B; baseline session ran second and shows machine-state drift (prefill declining 4330->2847 across runs)."
+}
