@@ -5087,7 +5087,7 @@ When fused from SkipSimplifiedLayerNormalization, the optional residual-sum outp
             "The minimum accuracy level of input A. It follows the same semantics as MatMulNBits.",
             AttributeProto::INT, static_cast<int64_t>(0))
       .Attr("activation",
-            "Activation applied to the gate projection.",
+            "Activation applied to the gate projection. Supported values: 'silu' and 'gelu'.",
             AttributeProto::STRING)
       .Attr("epsilon",
             "Epsilon used by the optional fused (Skip)SimplifiedLayerNormalization. Defaults to 1e-5.",

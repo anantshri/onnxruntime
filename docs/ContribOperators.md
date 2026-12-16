@@ -1125,9 +1125,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>ndim</tt> : int</dt>
 <dd>Spatial dimensionality: 1, 2, or 3. Default is 1.</dd>
 <dt><tt>state_channels_last</tt> : int</dt>
-<dd>State layout override (CUDA only): -1 follows channels_last, 0 uses [B,C,state_length], 1 uses [B,state_length,C].</dd>
+<dd>State layout override: -1 follows channels_last, 0 uses [B,C,state_length], 1 uses [B,state_length,C].</dd>
 <dt><tt>state_length</tt> : int</dt>
-<dd>Carry history length (CUDA only); 0 uses (kernel_size-1)*dilation. An explicit length must cover the receptive field; convolution reads its trailing history.</dd>
+<dd>Carry history length; 0 uses (kernel_size-1)*dilation. An explicit length must cover the receptive field; convolution reads its trailing history. Supported by the CUDA and WebGPU kernels.</dd>
 <dt><tt>state_update_capacity</tt> : int</dt>
 <dd>Compact speculative state-update capture capacity (CUDA extended path only, 0..8); when > 0, output 2 has shape (batch_size, state_update_capacity, channels) and records the first min(sequence_length, state_update_capacity) projected input rows and any remaining rows are zero.</dd>
 <dt><tt>state_window</tt> : int</dt>
@@ -4980,7 +4980,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>accuracy_level</tt> : int</dt>
 <dd>The minimum accuracy level of input A. It follows the same semantics as MatMulNBits.</dd>
 <dt><tt>activation</tt> : string (required)</dt>
-<dd>Activation applied to the gate projection.</dd>
+<dd>Activation applied to the gate projection. Supported values: 'silu' and 'gelu'.</dd>
 <dt><tt>bits</tt> : int</dt>
 <dd>Bit-width used to quantize both weight matrices. Currently only bits=4 is supported by the WebGPU kernel.</dd>
 <dt><tt>block_size</tt> : int (required)</dt>

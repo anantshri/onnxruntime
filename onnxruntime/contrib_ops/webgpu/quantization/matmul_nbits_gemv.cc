@@ -39,12 +39,13 @@ uint32_t SharedBytes(uint32_t bm) {
 
 class MatMulNBitsGEMVProgram final : public Program<MatMulNBitsGEMVProgram> {
  public:
-  MatMulNBitsGEMVProgram(uint32_t bm, uint32_t a_components, bool has_zero_points, bool has_bias)
+  MatMulNBitsGEMVProgram(uint32_t bm, uint32_t a_components, bool has_zero_points, bool has_bias, int64_t nbits)
       : Program{"MatMulNBitsGEMV"},
         bm_{bm},
         a_components_{a_components},
         has_zero_points_{has_zero_points},
-        has_bias_{has_bias} {}
+        has_bias_{has_bias},
+        nbits_{nbits} {}
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(MatMulNBitsGEMVProgram);
 
@@ -56,10 +57,14 @@ class MatMulNBitsGEMVProgram final : public Program<MatMulNBitsGEMVProgram> {
     const auto* bias = has_bias_ ? &shader.AddInput("bias", ShaderUsage::None) : nullptr;
     const auto& output = shader.AddOutput("output", ShaderUsage::UseElementTypeAlias);
     constexpr uint32_t kKLanes = kWorkgroupSize / kBN;
+    // Each 16-byte "b" element holds one int4 block32 blob, or half of an int8
+    // block32 blob (32 bytes).
+    const uint32_t elems_per_block = nbits_ == 4 ? 1u : 2u;
     shader.AdditionalImplementation()
         << "const BM = " << bm_ << "u;\nconst BN = " << kBN << "u;\nconst BK = " << kBK
         << "u;\nconst K_LANES = " << kKLanes << "u;\n"
         << "const A_ROW_STRIDE = " << kARowStride << "u;\n"
+        << "const ELEMS_PER_BLOCK = " << elems_per_block << "u;\n"
         << "var<workgroup> a_stage: array<vec4<f32>, " << bm_ * kARowStride << ">;\n"
         << "var<workgroup> partial: array<f32, " << bm_ * kWorkgroupSize << ">;\n";
 
@@ -69,7 +74,7 @@ class MatMulNBitsGEMVProgram final : public Program<MatMulNBitsGEMVProgram> {
   let batch = workgroup_idx / uniforms.num_n_tile;
   let n = (workgroup_idx % uniforms.num_n_tile) * BN + local_idx / K_LANES;
   let k_lane = local_idx % K_LANES;
-  let b_base = uniforms.weight_index * uniforms.N * uniforms.blocks;
+  let b_base = uniforms.weight_index * uniforms.N * uniforms.blocks * ELEMS_PER_BLOCK;
   let scale_base = uniforms.weight_index * uniforms.N * uniforms.blocks;
 )";
     // FP32 scalar accumulators: exact parity with the generic kernel's f32
@@ -109,26 +114,59 @@ class MatMulNBitsGEMVProgram final : public Program<MatMulNBitsGEMVProgram> {
 )";
     body << "        let scale = output_element_t("
          << scales.GetByOffset("scale_base + n * uniforms.blocks + scale_block") << ");\n";
-    if (has_zero_points_) {
-      body << "        let zero_index = (uniforms.weight_index * uniforms.N + n) * uniforms.zero_stride + scale_block;\n"
-           << "        let zero_word = " << zero_points->GetByOffset("zero_index / 8u") << ";\n"
-           << "        let zero = output_element_t((zero_word >> ((zero_index % 8u) * 4u)) & 15u);\n";
-    } else {
-      body << "        let zero = output_element_t(8);\n";
-    }
-    body << "        let packed = " << b.GetByOffset("b_base + n * uniforms.blocks + k / 32u") << ";\n";
-    for (uint32_t word = 0; word < 4; ++word) {
-      body << "        {\n          let bits = packed[" << word << "];\n"
-           << "          let lo = vec4<output_element_t>(unpack4xU8(bits & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);\n"
-           << "          let hi = vec4<output_element_t>(unpack4xU8((bits >> 4u) & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);\n"
-           << "          let w0 = vec4<f32>(vec4<output_element_t>(lo.x, hi.x, lo.y, hi.y) * scale);\n"
-           << "          let w1 = vec4<f32>(vec4<output_element_t>(lo.z, hi.z, lo.w, hi.w) * scale);\n";
-      for (uint32_t row = 0; row < bm_; ++row) {
-        const uint32_t offset = row * kARowStride + word * 2;
-        body << "          acc" << row << " += dot(vec4<f32>(a_stage[block * " << kABlockStride << "u + " << offset
-             << "u]), w0) + dot(vec4<f32>(a_stage[block * " << kABlockStride << "u + " << offset + 1 << "u]), w1);\n";
+    if (nbits_ == 4) {
+      // int4: zero points are nibble-packed 2-per-byte, with each column's nibble
+      // row padded to a whole byte (zero_stride).
+      if (has_zero_points_) {
+        body << "        let zero_index = (uniforms.weight_index * uniforms.N + n) * uniforms.zero_stride + scale_block;\n"
+             << "        let zero_word = " << zero_points->GetByOffset("zero_index / 8u") << ";\n"
+             << "        let zero = output_element_t((zero_word >> ((zero_index % 8u) * 4u)) & 15u);\n";
+      } else {
+        body << "        let zero = output_element_t(8);\n";
       }
-      body << "        }\n";
+      // One 16-byte blob per block: 4 u32 words, 8 nibbles each.
+      body << "        let packed = " << b.GetByOffset("b_base + n * uniforms.blocks + k / 32u") << ";\n";
+      for (uint32_t word = 0; word < 4; ++word) {
+        body << "        {\n          let bits = packed[" << word << "];\n"
+             << "          let lo = vec4<output_element_t>(unpack4xU8(bits & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);\n"
+             << "          let hi = vec4<output_element_t>(unpack4xU8((bits >> 4u) & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);\n"
+             << "          let w0 = vec4<f32>(vec4<output_element_t>(lo.x, hi.x, lo.y, hi.y) * scale);\n"
+             << "          let w1 = vec4<f32>(vec4<output_element_t>(lo.z, hi.z, lo.w, hi.w) * scale);\n";
+        for (uint32_t row = 0; row < bm_; ++row) {
+          const uint32_t offset = row * kARowStride + word * 2;
+          body << "          acc" << row << " += dot(vec4<f32>(a_stage[block * " << kABlockStride << "u + " << offset
+               << "u]), w0) + dot(vec4<f32>(a_stage[block * " << kABlockStride << "u + " << offset + 1 << "u]), w1);\n";
+        }
+        body << "        }\n";
+      }
+    } else {
+      // int8: zero points are one uint8 per block, byte-addressed with no padding.
+      if (has_zero_points_) {
+        body << "        let zero_byte_index = (uniforms.weight_index * uniforms.N + n) * uniforms.blocks + scale_block;\n"
+             << "        let zero_word = " << zero_points->GetByOffset("zero_byte_index / 4u") << ";\n"
+             << "        let zero = output_element_t((zero_word >> ((zero_byte_index % 4u) * 8u)) & 255u);\n";
+      } else {
+        body << "        let zero = output_element_t(128);\n";
+      }
+      // Two 16-byte blobs per block: 4 u32 words each, 4 bytes (weights) per word.
+      body << "        let blob0 = "
+           << b.GetByOffset("b_base + (n * uniforms.blocks + k / 32u) * ELEMS_PER_BLOCK") << ";\n"
+           << "        let blob1 = "
+           << b.GetByOffset("b_base + (n * uniforms.blocks + k / 32u) * ELEMS_PER_BLOCK + 1u") << ";\n";
+      for (uint32_t word = 0; word < 4; ++word) {
+        body << "        {\n"
+             << "          let w0 = vec4<f32>((vec4<output_element_t>(unpack4xU8(blob0[" << word
+             << "])) - vec4<output_element_t>(zero)) * scale);\n"
+             << "          let w1 = vec4<f32>((vec4<output_element_t>(unpack4xU8(blob1[" << word
+             << "])) - vec4<output_element_t>(zero)) * scale);\n";
+        for (uint32_t row = 0; row < bm_; ++row) {
+          const uint32_t offset = row * kARowStride;
+          body << "          acc" << row << " += dot(vec4<f32>(a_stage[block * " << kABlockStride << "u + " << offset
+               << "u + " << word << "u]), w0) + dot(vec4<f32>(a_stage[block * " << kABlockStride << "u + " << offset
+               << "u + 4u + " << word << "u]), w1);\n";
+        }
+        body << "        }\n";
+      }
     }
     body << R"(
       }
@@ -174,6 +212,7 @@ class MatMulNBitsGEMVProgram final : public Program<MatMulNBitsGEMVProgram> {
   uint32_t a_components_;
   bool has_zero_points_;
   bool has_bias_;
+  int64_t nbits_;
 };
 
 }  // namespace
@@ -187,7 +226,7 @@ bool CanApplyMatMulNBitsGEMV(const Tensor* a, uint32_t, uint32_t,
     return false;
   }
   const auto& limits = context.DeviceLimits();
-  return nbits == 4 && block_size == 32 && !has_weight_idx_indirect && override_M == 0 &&
+  return (nbits == 4 || nbits == 8) && block_size == 32 && !has_weight_idx_indirect && override_M == 0 &&
          (a->DataType() == DataTypeImpl::GetType<float>() ||
           (a->DataType() == DataTypeImpl::GetType<MLFloat16>() &&
            context.HasFeature(wgpu::FeatureName::ShaderF16))) &&
@@ -198,22 +237,24 @@ bool CanApplyMatMulNBitsGEMV(const Tensor* a, uint32_t, uint32_t,
 
 Status ApplyMatMulNBitsGEMV(const Tensor* a, const Tensor* b, const Tensor* scales,
                             const Tensor* zero_points, const Tensor* bias,
-                            uint32_t N, uint32_t K, uint32_t weight_index,
+                            uint32_t N, uint32_t K, uint32_t weight_index, int64_t nbits,
                             onnxruntime::webgpu::ComputeContext& context, Tensor* y) {
   const uint32_t M = MatrixRows(a);
   const uint32_t batch_count = narrow<uint32_t>(a->Shape().Size() / K / M);
   const uint32_t bm = TileRows(M);
   const uint32_t blocks = CeilDiv(K, 32u);
-  // Zero-point nibble stride matches the generic kernel's layout: row stride is
-  // byte-padded (2 nibbles per byte for 4-bit), and u32-word reads index
+  // int4: zero-point nibble stride matches the generic kernel's layout — the row
+  // stride is byte-padded (2 nibbles per byte for 4-bit), and u32-word reads index
   // linearly into the contiguous nibble buffer.
+  // int8: one byte per block, so the stride is just the block count; the shader
+  // addresses bytes directly and this uniform goes unused there.
   const uint32_t zero_stride = CeilDiv(blocks, 2u) * 2u;
   const uint32_t a_components = K % 4 == 0 ? 4u : 1u;
   const uint32_t n_tiles = CeilDiv(N, kBN);
   // The generated WGSL is identical for f32 and f16 activations, but the
   // tensor metadata (types) stays in the cache key, so each dtype still gets
   // its own compiled program entry.
-  MatMulNBitsGEMVProgram program{bm, a_components, zero_points != nullptr, bias != nullptr};
+  MatMulNBitsGEMVProgram program{bm, a_components, zero_points != nullptr, bias != nullptr, nbits};
   program.SetWorkgroupSize(kWorkgroupSize);
   program.SetDispatchGroupSize(n_tiles, batch_count);
   program.AddInput({a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(a_components)});
@@ -228,7 +269,7 @@ Status ApplyMatMulNBitsGEMV(const Tensor* a, const Tensor* b, const Tensor* scal
   }
   program.AddOutput({y, ProgramTensorMetadataDependency::TypeAndRank});
   program.AddUniformVariables({M, N, K, blocks, zero_stride, n_tiles, batch_count, weight_index});
-  program.CacheHint(bm, a_components, zero_points != nullptr, bias != nullptr);
+  program.CacheHint(bm, a_components, zero_points != nullptr, bias != nullptr, static_cast<uint32_t>(nbits));
   return context.RunProgram(program);
 }
 

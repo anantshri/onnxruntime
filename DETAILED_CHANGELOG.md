@@ -9,6 +9,123 @@ below; drop sections that genuinely don't apply.
 
 ---
 
+## 2026-12-15 — LFM2.5 / Spark-X2.6 response-time follow-ups (branch optimization-14-dec-2026)
+
+**Summary:** Continued the WebGPU on-device chat optimization work with three
+changes aimed at the LFM2.5-350M and Spark-X2.6-1.7B workloads: (1) a
+short-causal-conv graph fusion that rewrites LFM2.5's ten conv blocks into a
+single `CausalConvWithState` call each, (2) WebGPU kernel support for the
+`state_length` / `state_channels_last` attributes those fusions need,
+and (3) two MatMulNBits decode improvements — int8 support in the GEMV
+kernel and an exact-GELU gate activation for the `MatMulNBitsMlp` fusion.
+All changes verified on Lavapipe (software Vulkan) plus the real vendored
+models; browser A/B numbers are pending a real-GPU run.
+
+**Why:** After the 2026-12-14 stack, decode step time is dominated by
+per-dispatch CPU overhead: LFM2.5 runs ~260 dispatches per generated token
+(~55 µs each on an M4 Max), Spark-X2.6 ~400+. The biggest remaining
+per-model dispatch sinks found by graph inspection were LFM's conv-block
+elementwise soup (~9 extra dispatches per conv block) and Spark's Gelu-gated
+MLP (the existing `MatMulNBitsMlpFusion` only supports SiLU) plus its q8
+projections (out_proj, head gate, 131k-vocab lm_head), which the 12-14 GEMV
+kernel — int4-only — could not serve.
+
+**What changed:**
+- `core/optimizer/causal_conv_with_state_fusion.{h,cc}` (new): matches
+  `Transpose → Split(3×C) → Mul(gate) → Concat(past) → Conv(depthwise)
+  → Slice(keep-last-L) → Mul(value) → Transpose` and emits
+  `3×Slice(projection) + Mul + CausalConvWithState(ndim=1, channels_last=1,
+  state_channels_last=0, state_length=S) + Mul`. The fused op computes
+  exactly the last L conv positions the runtime `-L` trim Slice kept and
+  re-emits the carry state with the model's original shape, so the graph's
+  feed/fetch contract is unchanged. Registered at optimization **level 1**
+  (before EP partitioning) and gated on the WebGPU kernel being present:
+  the layout transformation applied during partitioning rewrites plain
+  Convs into `com.ms.internal.nhwc.Conv`, which the pattern no longer
+  matches — this ordering bit was found by tracing a session-level test.
+- `contrib_ops/webgpu/bert/causal_conv_with_state.{h,cc}` +
+  `causal_conv_with_state.wgsl.template`: the WebGPU kernel now honors the
+  schema's `state_length` (carry history longer than the receptive field;
+  convolution reads the trailing history) and `state_channels_last` (state
+  layout independent of the activation layout) attributes — both previously
+  CUDA-only — with the state addressing split from the activation addressing
+  in the shader. `state_length=0` keeps the old behavior bit-for-bit.
+- `contrib_ops/webgpu/quantization/matmul_nbits_gemv.cc`: the decode GEMV
+  now also dispatches for `bits=8` block-32 weights (Spark's out_proj /
+  head gate / lm_head): per-block zero points are byte-addressed (no nibble
+  packing), two 16-byte blob loads per block, `unpack4xU8` dequant matching
+  the generic kernel's formula; cache hint includes the bit width.
+- `contrib_ops/webgpu/quantization/matmul_nbits_mlp{.h,.cc,.wgsl.template}`
+  + `core/optimizer/matmul_nbits_mlp_fusion.cc`: added the `gelu` activation
+  kind (`MlpActivationKind::Gelu`) using the same Abramowitz-Stegun erf the
+  standalone WebGPU Gelu kernel uses, threaded through the fusion matcher
+  (ONNX `Gelu`, `approximate='none'` only), the elementwise fallback program,
+  and the fused decode template.
+- `docs/ContribOperators.md` + schema doc strings updated for the new
+  activation value and the two formerly CUDA-only attributes.
+
+**Why not the MLP fusion on these models yet (follow-up):** graph inspection
+of the fully-optimized LFM2.5/Spark-X2.6 graphs shows `MatMulNBitsMlp`
+never engages for either model: `ValidateMatMulNBitsPair` requires
+zero-point-free projections and both HF exports carry zero points
+(`HasInput(node, 3)`), so gate/up stay as separate `MatMulNBits` calls
+(LFM surfaces them as QuickGelu = 16 nodes; Spark keeps 28 exact Gelu
+nodes). Teaching the `MatMulNBitsMlp` kernel (schema + WGSL decode shader)
+to accept optional zero-point inputs is the natural next step and would
+collapse 4 dispatches per MLP per layer on both models.
+
+**Commands:**
+- Native build: `CC=clang CXX=clang++ ./build.sh --config Release --parallel
+  --use_webgpu --skip_tests --build_dir build/WebGPU --build --target
+  onnxruntime_provider_test` and `--target onnxruntime_test_all` (clang 21;
+  an unrelated pre-existing `offsetof` warning in
+  `test/framework/ep_plugin_provider_test.cc` had to be pragma-suppressed to
+  link `onnxruntime_test_all` — first time that binary is built on this
+  branch).
+- Tests (Lavapipe, `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+  XDG_RUNTIME_DIR=/tmp/opencode/xdg`):
+  - `onnxruntime_provider_test --gtest_filter='CausalConvWithStateTest.*'` →
+    38 passed (incl. the new channels-last activations / channels-first
+    3-position state case).
+  - `onnxruntime_provider_test --gtest_filter='WebGpuMatMulNBitsTest.GEMV*'`
+    → 7 passed (incl. int8 decode rows, int8 tails, int8 f16).
+  - `onnxruntime_test_all --gtest_filter='*CausalConvWithStateFusion*'` →
+    5 passed (pattern, session-level numeric parity on WebGPU, two
+    structural negatives, real-model yield).
+  - `onnxruntime_test_all --gtest_filter='*MatMulNBitsMlpFusion*'` → 21/25
+    passed; the 4 failures (QLoRA numerics + Simplified-norm variants) fail
+    identically without this branch's changes — software-Vulkan f16
+    tolerance artifacts, one of which upstream #34011 documents as failing
+    on main on other GPUs.
+- Real-model yield check: new
+  `GraphTransformationTests.WebGpuFusionsOnRealBenchmarkModels` loads the
+  vendored models and asserts the fused graph counts (skips when
+  `bench/models` is absent, so it stays hermetic).
+
+**Verification:**
+- LFM2.5-350M optimized graph (Level1+2+3, WebGPU): all ten conv blocks fuse
+  (`CausalConvWithState=10`), `Conv=0`, `Transpose=0` graph-wide (the conv
+  blocks previously forced two channel transposes each, ~14 MB per block at
+  the 2.3k-token prefill), `Concat` 12 → 2, and the q/k norms fold into GQA
+  (`SimplifiedLayerNormalization` 44 → 32) via the upstream pre-norm fusion.
+- Spark-X2.6-1.7B optimized graph: 28 exact Gelu nodes remain (MLP fusion
+  blocked by zero points, see above); int8 GEMV coverage verified by unit
+  tests on Lavapipe.
+- Browser A/B on Apple GPU: pending — `bench/ort-opt` wasm needs a rebuild
+  of `ort-wasm-full.asyncify` from this branch before `bench/serve.py` A/B.
+
+**Notes:**
+- The conv fusion registers at Level1 unconditionally-for-WebGPU rather than
+  behind a session option; it is graph-shape conservative (single-consumer
+  checks, static state shapes, exact exporter idioms) and falls back to the
+  unfused pattern on any mismatch.
+- `MatMulNBitsGEMV`'s int4 numerics are unchanged from the 12-14 version (the
+  shader now scales the blob base by a constant `ELEMS_PER_BLOCK=1` and the
+  cache hint carries the bit width, so both the shader text and the program
+  cache key differ, but the arithmetic is identical).
+
+---
+
 ## 2026-12-14 — WebGPU LLM decode optimization stack (branch optimization-14-dec-2026)
 
 **Summary:** Ported a seven-PR upstream performance stack for on-device LLM

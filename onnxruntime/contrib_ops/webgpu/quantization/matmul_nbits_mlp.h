@@ -18,10 +18,11 @@ using namespace onnxruntime::webgpu;
 using onnxruntime::webgpu::ComputeContext;
 
 // Gate activation applied between the gate and up MatMulNBits projections.
-// Currently only SiLU is supported; future activations (e.g. GELU for Gemma-style
-// gated MLPs) can be added here and threaded through the kernel and shader template.
+// Future activations can be added here and threaded through the kernel and shader
+// template (see the activation_kind block in matmul_nbits_mlp.wgsl.template).
 enum class MlpActivationKind : uint32_t {
   Silu = 0,
+  Gelu = 1,
 };
 
 // Parses the `activation` attribute string into MlpActivationKind. Returns a non-OK

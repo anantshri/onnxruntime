@@ -373,7 +373,9 @@ TEST(WebGpuMatMulNBitsTest, SmallMSimtOtherQuantizationFallbacks) {
 template <typename T = float>
 void RunMatMulNBitsGEMVTest(const std::vector<int64_t>& a_shape, int64_t N, bool expect_gemv,
                             bool has_zero_points = false, bool has_bias = false, int64_t block_size = 32,
-                            int64_t bits = 4, bool random_values = false) {
+                            int64_t bits = 4, bool random_values = false,
+                            float output_tolerance_override = -1.0f,
+                            float relative_tolerance_override = -1.0f) {
   const int64_t K = a_shape.back();
   const int64_t rows = TensorShape(a_shape).Size() / K;
   SCOPED_TRACE(testing::Message() << "A=" << TensorShape(a_shape) << ", N=" << N
@@ -470,7 +472,12 @@ void RunMatMulNBitsGEMVTest(const std::vector<int64_t>& a_shape, int64_t N, bool
   output_shape.back() = N;
   test.AddOutput<T>("Y", output_shape, expected.data(), expected.size());
   const bool is_f16 = std::is_same_v<T, MLFloat16>;
-  test.SetOutputTolerance(is_f16 ? (random_values ? 0.002f : 0.001f) : 1e-4f, 0.0f);
+  // int8 weights span ±128 so the accumulated sums are ~64x larger than the int4
+  // cases; the default tolerances are tuned for int4 magnitudes. Overridden per
+  // call where the weight range demands it.
+  const float default_tolerance = is_f16 ? (random_values ? 0.002f : 0.001f) : 1e-4f;
+  test.SetOutputTolerance(output_tolerance_override >= 0.0f ? output_tolerance_override : default_tolerance,
+                          relative_tolerance_override >= 0.0f ? relative_tolerance_override : 0.0f);
 
   const auto severity = logging::LoggingManager::DefaultLogger().GetSeverity();
   logging::LoggingManager::SetDefaultLoggerSeverity(logging::Severity::kINFO);
@@ -519,6 +526,33 @@ TEST(WebGpuMatMulNBitsTest, GEMVFloat16) {
   }
   RunMatMulNBitsGEMVTest<MLFloat16>({1, 512}, 40, true, true, true);
   RunMatMulNBitsGEMVTest<MLFloat16>({3, 512}, 40, true, false, false, 32, 4, true);
+}
+
+TEST(WebGpuMatMulNBitsTest, GEMVInt8DecodeRows) {
+  for (int64_t M = 1; M <= 5; ++M) {
+    RunMatMulNBitsGEMVTest({M, 512}, 40, M <= 4, M % 2 == 0, M % 3 == 0, 32, 8, false, 2e-3f);
+  }
+}
+
+TEST(WebGpuMatMulNBitsTest, GEMVInt8TailsAndOptionalInputs) {
+  RunMatMulNBitsGEMVTest({1, 514}, 41, true, true, true, 32, 8, false, 2e-3f);      // K % 4 != 0 (scalar staging)
+  RunMatMulNBitsGEMVTest({2, 516}, 37, true, true, false, 32, 8, false, 2e-3f);     // partial N tile, no zero points
+  RunMatMulNBitsGEMVTest({1, 1024}, 33, true, false, true, 32, 8, false, 2e-3f);    // K == 2 * BK slab
+  RunMatMulNBitsGEMVTest({4, 1026}, 40, true, true, true, 32, 8, true, 2e-3f, 1e-3f);
+}
+
+TEST(WebGpuMatMulNBitsTest, GEMVInt8Float16) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU EP is unavailable";
+  }
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+    GTEST_SKIP() << "WebGPU adapter does not support shader-f16";
+  }
+  // f16 outputs round at ~1 ulp of the result magnitude; int8 sums reach tens.
+  RunMatMulNBitsGEMVTest<MLFloat16>({1, 512}, 40, true, true, true, 32, 8, false, 0.06f, 2e-3f);
+  RunMatMulNBitsGEMVTest<MLFloat16>({3, 513}, 40, true, false, false, 32, 8, true, 0.06f, 2e-3f);
 }
 
 TEST(WebGpuMatMulNBitsTest, Float16_4Bits_SubgroupMatrixTiles) {

@@ -12,12 +12,23 @@ right heading. Record the blow-by-blow detail (commands, diffs, reasoning) in
 
 ### Added
 
-- WebGPU `MatMulNBitsGEMV` kernel: dedicated decode-shaped (M=1..4) int4
-  block-32 GEMV for f32/f16 activations, closing the gap where small
-  decoder projections (e.g. SmolLM2-360M, K=960) fell through to the generic
-  tile kernel. Measured on Apple GPU (Chrome 158/Metal, q4f16):
+- WebGPU short-causal-conv fusion for LFM-style hybrid models: a new
+  `CausalConvWithStateFusion` (runs at optimization level 1, before EP
+  partitioning) rewrites each `Transpose+Split+Mul+Concat+Conv+Slice+Mul+Slice+Transpose`
+  block into two `Slice`s, two `Mul`s, and one `CausalConvWithState` call.
+  The WebGPU `CausalConvWithState` kernel now honors the `state_length`
+  and `state_channels_last` attributes (previously CUDA-only), preserving the
+  model's carry-state shapes exactly. On the LFM2.5-350M graph all ten conv
+  blocks fuse and every conv-block Transpose is eliminated.
+- WebGPU `MatMulNBitsGEMV` kernel: dedicated decode-shaped (M=1..4)
+  block-32 GEMV for f32/f16 activations, now for int4 **and int8** weights,
+  closing the gap where small decoder projections fell through to the
+  generic tile kernel. Measured on Apple GPU (Chrome 158/Metal, q4f16):
   SmolLM2-360M decode 23.0 → 47.2 tok/s median (+105%), average step time
   43 ms → 21 ms; prefill unchanged by design.
+- GELU gate activation for the WebGPU `MatMulNBitsMlp` fusion (exact,
+  erf-based, matching the standalone Gelu kernel), enabling Gemma/Spark-style
+  Gelu-gated MLPs to fuse once their projections carry no zero points.
 - WebGPU LLM chat benchmark harness (`bench/`): transformers.js-based
   prefill/decode benchmark over headless Chromium (Playwright) with
   WebGPU-over-SwiftShader for GPU-less machines, an `--ort-opt` A/B switch

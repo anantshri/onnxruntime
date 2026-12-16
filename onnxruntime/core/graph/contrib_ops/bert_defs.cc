@@ -5235,11 +5235,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Attr("input_channel_offset", "Starting channel of the channels-last input slice (CUDA only).",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Attr("state_length",
-              "Carry history length (CUDA only); 0 uses (kernel_size-1)*dilation. "
-              "An explicit length must cover the receptive field; convolution reads its trailing history.",
+              "Carry history length; 0 uses (kernel_size-1)*dilation. "
+              "An explicit length must cover the receptive field; convolution reads its trailing history. "
+              "Supported by the CUDA and WebGPU kernels.",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Attr("state_channels_last",
-              "State layout override (CUDA only): -1 follows channels_last, "
+              "State layout override: -1 follows channels_last, "
               "0 uses [B,C,state_length], 1 uses [B,state_length,C].",
               AttributeProto::INT, static_cast<int64_t>(-1))
         .Attr("state_update_capacity",

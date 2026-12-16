@@ -5,6 +5,7 @@
 #param has_bias
 #param has_conv_state
 #param output_present_state
+#param state_channels_last
 #param use_silu
 
 #use guardAgainstOutOfBoundsWorkgroupSizes
@@ -23,7 +24,10 @@ $MAIN {
   let input_length = uniforms.input_length;
   let kernel_size = uniforms.kernel_size;
   let dilation = uniforms.dilation;
-  let state_length = uniforms.state_length;  // = (kernel_size - 1) * dilation
+  let state_length = uniforms.state_length;  // >= (kernel_size - 1) * dilation
+  // When the carry state holds more history than the receptive field, the
+  // convolution reads its trailing history: skip the leading positions.
+  let history_offset = state_length - (kernel_size - 1u) * dilation;
 
   // Decompose global_idx so that adjacent invocations touch adjacent memory in the active layout.
   // The full (batch, channel, position) index space is covered either way; only the order changes.
@@ -41,17 +45,21 @@ $MAIN {
 #endif
 
   // Both layouts are dense, so a strided (batch, position, channel) view covers them: the base is
-  // the (batch, channel) origin and successive positions are pos_stride elements apart.
+  // the (batch, channel) origin and successive positions are pos_stride elements apart. The
+  // activation layout and the carry-state layout are selected independently.
 #if channels_last
   // (batch_size, sequence_length, d_1, ..., d_n), channels = d_1 * ... * d_n
   let input_base = batch_idx * channels * input_length + channel_idx;
   let input_pos_stride = channels;
-  let state_base = batch_idx * channels * state_length + channel_idx;
-  let state_pos_stride = channels;
 #else
   // (batch_size, channels, sequence_length)
   let input_base = (batch_idx * channels + channel_idx) * input_length;
   let input_pos_stride = 1u;
+#endif
+#if state_channels_last
+  let state_base = batch_idx * channels * state_length + channel_idx;
+  let state_pos_stride = channels;
+#else
   let state_base = (batch_idx * channels + channel_idx) * state_length;
   let state_pos_stride = 1u;
 #endif
@@ -75,7 +83,7 @@ $MAIN {
 
   for (var j: u32 = 0; j < kernel_size; j = j + 1) {
     // virtual_pos is the position in the concatenated [conv_state, input]
-    let virtual_pos = pos + j * dilation;
+    let virtual_pos = history_offset + pos + j * dilation;
 
     var val: input_element_t = 0.0;
 

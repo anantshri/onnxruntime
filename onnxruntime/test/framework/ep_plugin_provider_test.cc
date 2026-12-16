@@ -2766,6 +2766,12 @@ struct ExternalDataLoaderPluginTestContext {
     allow_pageable_to_device = true;
   }
 
+  // offsetof on this non-standard-layout type is a container-of pattern; clang warns
+  // even though the layout is fixed by the C ABI struct it embeds.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+#endif
   static OrtStatus* ORT_API_CALL CreateDataTransferImpl(OrtEpFactory* this_ptr,
                                                         OrtDataTransferImpl** out) noexcept {
     auto& ctx = *reinterpret_cast<ExternalDataLoaderPluginTestContext*>(
@@ -2794,6 +2800,9 @@ struct ExternalDataLoaderPluginTestContext {
         reinterpret_cast<const char*>(this_ptr) - offsetof(ExternalDataLoaderPluginTestContext, ep_factory));
     return ctx.is_stream_aware;
   }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
   static OrtStatus* ORT_API_CALL CreateSyncStreamForDeviceImpl(OrtEpFactory*,
                                                                const OrtMemoryDevice*,

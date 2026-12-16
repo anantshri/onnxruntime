@@ -24,13 +24,14 @@ using matmul_nbits_fusion_utils::IsSupportedSkipSimplifiedLayerNormalization;
 
 constexpr const char* kActivationAttrName = "activation";
 // The transformer name is generic for future expansion, but the current fused
-// pattern and emitted op only support gate activation = "silu". To add another
-// gate activation (e.g. GELU for Gemma-style MLPs), extend the pattern matcher
-// below to recognize the new activation subgraph (or a unary node like `Gelu`),
-// add the new value to `MlpActivationKind` in matmul_nbits_mlp.h, and update
-// `EmitGateActivationExpr` plus the `#if activation_kind` block in the WGSL
-// template.
+// pattern and emitted op support gate activation = "silu" (including the
+// QuickGelu(alpha=1.0) shape QuickGeluFusion emits) and "gelu". To add another
+// gate activation, extend the pattern matcher below to recognize the new
+// activation subgraph, add the new value to `MlpActivationKind` in
+// matmul_nbits_mlp.h, and update `EmitGateActivationExpr` plus the
+// `#if activation_kind` block in the WGSL template.
 constexpr const char* kSupportedActivation = "silu";
+constexpr const char* kGeluActivation = "gelu";
 
 const Node* GetInputNode(const Graph& graph, const Node& node, size_t input_index) {
   const auto* edge = graph_utils::GetInputEdge(node, static_cast<int>(input_index));
@@ -94,6 +95,17 @@ bool IsSupportedQuickGelu(const Node& node) {
   // QuickGelu activation but is not the SiLU function that the fused kernel
   // implements, so we conservatively reject it here.
   return GetFloatAttr(node, "alpha", 1.0f) == 1.0f;
+}
+
+bool IsSupportedGelu(const Node& node) {
+  if (!graph_utils::IsSupportedOptypeVersionAndDomain(node, "Gelu", {20})) {
+    return false;
+  }
+  // The kernel implements exact GELU (erf-based). Gelu-20's `approximate` attribute
+  // defaults to "none"; reject the tanh approximation since it is a different function.
+  const auto& attrs = node.GetAttributes();
+  const auto approximate_it = attrs.find("approximate");
+  return approximate_it == attrs.end() || approximate_it->second.s() == "none";
 }
 
 bool HasSingleNonGraphConsumer(const Graph& graph, const Node& node) {
@@ -227,18 +239,23 @@ bool IsFuseCandidateSilu(const Graph& graph,
   return final_mul_matches;
 }
 
-// Validates the fused-QuickGelu activation shape produced by QuickGeluFusion:
-//   gate_matmul -> QuickGelu(alpha=1.0) -> final_mul <- up_matmul
-bool IsFuseCandidateQuickGelu(const Graph& graph,
-                              const Node& gate_matmul,
-                              const Node& up_matmul,
-                              const Node& quick_gelu,
-                              const Node& final_mul) {
-  if (!IsSupportedQuickGelu(quick_gelu) || !IsSupportedMul(final_mul)) {
+// Validates a single-node gate activation consumed by `final_mul`, where the
+// activation is either a fused QuickGelu(alpha=1.0) (the shape QuickGeluFusion
+// produces) or an exact ONNX Gelu:
+//   gate_matmul -> activation -> final_mul <- up_matmul
+bool IsFuseCandidateUnaryActivation(const Graph& graph,
+                                    const Node& gate_matmul,
+                                    const Node& up_matmul,
+                                    const Node& activation,
+                                    const Node& final_mul) {
+  if (!IsSupportedQuickGelu(activation) && !IsSupportedGelu(activation)) {
+    return false;
+  }
+  if (!IsSupportedMul(final_mul)) {
     return false;
   }
 
-  if (!HasSingleNonGraphConsumer(graph, quick_gelu)) {
+  if (!HasSingleNonGraphConsumer(graph, activation)) {
     return false;
   }
 
@@ -246,13 +263,13 @@ bool IsFuseCandidateQuickGelu(const Graph& graph,
     return false;
   }
 
-  if (quick_gelu.InputDefs()[0] != gate_matmul.OutputDefs()[0]) {
+  if (activation.InputDefs()[0] != gate_matmul.OutputDefs()[0]) {
     return false;
   }
 
   const bool final_mul_matches =
-      (final_mul.InputDefs()[0] == quick_gelu.OutputDefs()[0] && final_mul.InputDefs()[1] == up_matmul.OutputDefs()[0]) ||
-      (final_mul.InputDefs()[1] == quick_gelu.OutputDefs()[0] && final_mul.InputDefs()[0] == up_matmul.OutputDefs()[0]);
+      (final_mul.InputDefs()[0] == activation.OutputDefs()[0] && final_mul.InputDefs()[1] == up_matmul.OutputDefs()[0]) ||
+      (final_mul.InputDefs()[1] == activation.OutputDefs()[0] && final_mul.InputDefs()[0] == up_matmul.OutputDefs()[0]);
   return final_mul_matches;
 }
 
@@ -290,11 +307,11 @@ Status MatMulNBitsMlpFusion::ApplyImpl(Graph& graph, bool& modified, int graph_l
     const Node* activation_root = nullptr;
     const Node* up_matmul = nullptr;
     if (IsMatMulNBitsWithoutZeroPointOrGroupIdx(*input1) &&
-        (IsSupportedMul(*input0) || IsSupportedQuickGelu(*input0))) {
+        (IsSupportedMul(*input0) || IsSupportedQuickGelu(*input0) || IsSupportedGelu(*input0))) {
       activation_root = input0;
       up_matmul = input1;
     } else if (IsMatMulNBitsWithoutZeroPointOrGroupIdx(*input0) &&
-               (IsSupportedMul(*input1) || IsSupportedQuickGelu(*input1))) {
+               (IsSupportedMul(*input1) || IsSupportedQuickGelu(*input1) || IsSupportedGelu(*input1))) {
       activation_root = input1;
       up_matmul = input0;
     } else {
@@ -302,27 +319,36 @@ Status MatMulNBitsMlpFusion::ApplyImpl(Graph& graph, bool& modified, int graph_l
     }
 
     // The gate-side subgraph between `gate_matmul` and the outer Mul `node`
-    // takes one of two shapes:
+    // takes one of three shapes:
     //   1) SiLU decomposed: gate -> Sigmoid -+
     //                       gate ------------+-> silu_mul -> node
     //      `activation_root` is the inner Mul (silu_mul); 2 intermediates.
     //   2) Fused QuickGelu (post QuickGeluFusion): gate -> QuickGelu -> node
     //      `activation_root` is the QuickGelu node; 1 intermediate.
+    //   3) Exact GELU: gate -> Gelu(approximate='none') -> node
+    //      `activation_root` is the Gelu node; 1 intermediate.
     const Node* gate_matmul = nullptr;
     InlinedVector<const Node*> activation_intermediates;
     std::string_view matched_shape;
+    std::string_view activation_name;
 
-    if (IsSupportedQuickGelu(*activation_root)) {
+    if (IsSupportedQuickGelu(*activation_root) || IsSupportedGelu(*activation_root)) {
       const Node* qg_input = GetInputNode(graph, *activation_root, 0);
       if (qg_input == nullptr || !IsMatMulNBitsWithoutZeroPointOrGroupIdx(*qg_input)) {
         continue;
       }
       gate_matmul = qg_input;
-      if (!IsFuseCandidateQuickGelu(graph, *gate_matmul, *up_matmul, *activation_root, node)) {
+      if (!IsFuseCandidateUnaryActivation(graph, *gate_matmul, *up_matmul, *activation_root, node)) {
         continue;
       }
+      if (IsSupportedGelu(*activation_root)) {
+        activation_name = kGeluActivation;
+        matched_shape = "gelu";
+      } else {
+        activation_name = kSupportedActivation;
+        matched_shape = "quick_gelu";
+      }
       activation_intermediates.push_back(activation_root);
-      matched_shape = "quick_gelu";
     } else {
       const Node* silu_input0 = GetInputNode(graph, *activation_root, 0);
       const Node* silu_input1 = GetInputNode(graph, *activation_root, 1);
@@ -347,6 +373,7 @@ Status MatMulNBitsMlpFusion::ApplyImpl(Graph& graph, bool& modified, int graph_l
       activation_intermediates.push_back(sigmoid);
       activation_intermediates.push_back(activation_root);
       matched_shape = "silu";
+      activation_name = kSupportedActivation;
     }
 
     if (gate_matmul->OpType() == "MatMulNBitsQLoRA" && !enable_qlora_fusion_) {
@@ -393,7 +420,7 @@ Status MatMulNBitsMlpFusion::ApplyImpl(Graph& graph, bool& modified, int graph_l
     utils::SetNodeAttribute(utils::MakeAttribute("bits", GetIntAttr(*gate_matmul, "bits", 4)), attrs);
     utils::SetNodeAttribute(utils::MakeAttribute("block_size", GetIntAttr(*gate_matmul, "block_size", -1, true)), attrs);
     utils::SetNodeAttribute(utils::MakeAttribute("accuracy_level", GetIntAttr(*gate_matmul, "accuracy_level", 0)), attrs);
-    utils::SetNodeAttribute(utils::MakeAttribute(kActivationAttrName, std::string{kSupportedActivation}), attrs);
+    utils::SetNodeAttribute(utils::MakeAttribute(kActivationAttrName, std::string{activation_name}), attrs);
     utils::SetNodeAttribute(utils::MakeAttribute("epsilon", GetFloatAttr(*norm, "epsilon", 1e-5f)), attrs);
     const bool is_qlora = gate_matmul->OpType() == "MatMulNBitsQLoRA";
     if (is_qlora) {

@@ -26,6 +26,7 @@ namespace test {
 namespace {
 
 constexpr const char* kExpectedActivation = "silu";
+constexpr const char* kExpectedGeluActivation = "gelu";
 
 enum class NormAnchorKind {
   kSimplified,
@@ -47,9 +48,11 @@ enum class BiasKind {
 //                gate ------------+-> Mul -> final_mul
 //   kQuickGelu : gate -> com.microsoft::QuickGelu(alpha=1.0) -> final_mul
 //                (the shape QuickGeluFusion produces after PR #28410.)
+//   kGelu      : gate -> Gelu(approximate='none') -> final_mul
 enum class ActivationShape {
   kSilu,
   kQuickGelu,
+  kGelu,
 };
 
 enum class SkipNormVariant {
@@ -72,7 +75,8 @@ NodeAttributes MakeMatMulNBitsAttrs(int64_t k, int64_t n, int64_t block_size, in
   return attrs;
 }
 
-Status CheckMatMulNBitsMlpFusedGraphImpl(const Graph& graph, NormAnchorKind norm_anchor_kind) {
+Status CheckMatMulNBitsMlpFusedGraphImpl(const Graph& graph, NormAnchorKind norm_anchor_kind,
+                                         const char* expected_activation) {
   const auto op_to_count = CountOpsInGraph(graph);
   if (OpCount(op_to_count, "com.microsoft.MatMulNBitsMlp") != 1 ||
       OpCount(op_to_count, "com.microsoft.MatMulNBits") != 0 ||
@@ -80,6 +84,7 @@ Status CheckMatMulNBitsMlpFusedGraphImpl(const Graph& graph, NormAnchorKind norm
       OpCount(op_to_count, "com.microsoft.SkipSimplifiedLayerNormalization") != 0 ||
       OpCount(op_to_count, "Sigmoid") != 0 ||
       OpCount(op_to_count, "com.microsoft.QuickGelu") != 0 ||
+      OpCount(op_to_count, "Gelu") != 0 ||
       OpCount(op_to_count, "Mul") != 0) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Unexpected operator counts after MatMulNBitsMlpFusion.");
   }
@@ -100,8 +105,8 @@ Status CheckMatMulNBitsMlpFusedGraphImpl(const Graph& graph, NormAnchorKind norm
                         "Non-passthrough fusion should expose only the Y output.");
 
       const auto* activation_attr = graph_utils::GetNodeAttribute(node, "activation");
-      ORT_RETURN_IF_NOT(activation_attr != nullptr && activation_attr->s() == kExpectedActivation,
-                        "Fused node must carry activation='silu'.");
+      ORT_RETURN_IF_NOT(activation_attr != nullptr && activation_attr->s() == expected_activation,
+                        "Fused node must carry the expected activation attribute.");
     }
   }
 
@@ -109,11 +114,19 @@ Status CheckMatMulNBitsMlpFusedGraphImpl(const Graph& graph, NormAnchorKind norm
 }
 
 Status CheckMatMulNBitsMlpSimplifiedFusedGraph(const Graph& graph) {
-  return CheckMatMulNBitsMlpFusedGraphImpl(graph, NormAnchorKind::kSimplified);
+  return CheckMatMulNBitsMlpFusedGraphImpl(graph, NormAnchorKind::kSimplified, kExpectedActivation);
 }
 
 Status CheckMatMulNBitsMlpSkipFusedGraph(const Graph& graph) {
-  return CheckMatMulNBitsMlpFusedGraphImpl(graph, NormAnchorKind::kSkipSimplified);
+  return CheckMatMulNBitsMlpFusedGraphImpl(graph, NormAnchorKind::kSkipSimplified, kExpectedActivation);
+}
+
+Status CheckMatMulNBitsMlpSimplifiedGeluFusedGraph(const Graph& graph) {
+  return CheckMatMulNBitsMlpFusedGraphImpl(graph, NormAnchorKind::kSimplified, kExpectedGeluActivation);
+}
+
+Status CheckMatMulNBitsMlpSkipGeluFusedGraph(const Graph& graph) {
+  return CheckMatMulNBitsMlpFusedGraphImpl(graph, NormAnchorKind::kSkipSimplified, kExpectedGeluActivation);
 }
 
 Status CheckMatMulNBitsMlpSkipOutputPassthroughFusedGraph(const Graph& graph) {
@@ -189,7 +202,8 @@ void BuildMatMulNBitsMlpWebGpuPatternImpl(ModelTestBuilder& builder,
                                           ActivationShape activation_shape = ActivationShape::kSilu,
                                           SkipNormVariant skip_norm_variant = SkipNormVariant::kDefault,
                                           bool qlora = false, bool empty_adapter = false,
-                                          bool projections_use_residual = false) {
+                                          bool projections_use_residual = false,
+                                          bool gelu_tanh_approximation = false) {
   constexpr int64_t k = 32;
   constexpr int64_t n = 8;
   constexpr int64_t block_size = 32;
@@ -290,15 +304,24 @@ void BuildMatMulNBitsMlpWebGpuPatternImpl(ModelTestBuilder& builder,
 
   Node* sigmoid = nullptr;
   Node* silu_mul = nullptr;
-  Node* quick_gelu = nullptr;
+  Node* activation_node = nullptr;
   if (activation_shape == ActivationShape::kSilu) {
     NodeArg* sigmoid_out = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{1, n});
     sigmoid = &builder.AddNode("Sigmoid", {gate_out}, {sigmoid_out});
     silu_mul = &builder.AddNode("Mul", {gate_out, sigmoid_out}, {activated_out});
-  } else {
+  } else if (activation_shape == ActivationShape::kQuickGelu) {
     NodeAttributes quick_gelu_attrs;
     utils::SetNodeAttribute(utils::MakeAttribute("alpha", 1.0f), quick_gelu_attrs);
-    quick_gelu = &builder.AddNode("QuickGelu", {gate_out}, {activated_out}, kMSDomain, &quick_gelu_attrs);
+    activation_node = &builder.AddNode("QuickGelu", {gate_out}, {activated_out}, kMSDomain, &quick_gelu_attrs);
+  } else {
+    if (gelu_tanh_approximation) {
+      NodeAttributes gelu_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("approximate", std::string{"tanh"}), gelu_attrs);
+      activation_node = &builder.AddNode("Gelu", {gate_out}, {activated_out}, kOnnxDomain, &gelu_attrs);
+    } else {
+      // Default (onnx) domain; no attributes means Gelu-20's exact variant.
+      activation_node = &builder.AddNode("Gelu", {gate_out}, {activated_out});
+    }
   }
   Node& final_mul = builder.AddNode("Mul", {activated_out, up_out}, {output});
 
@@ -313,8 +336,8 @@ void BuildMatMulNBitsMlpWebGpuPatternImpl(ModelTestBuilder& builder,
   if (silu_mul != nullptr) {
     SetWebGpuProvider(*silu_mul);
   }
-  if (quick_gelu != nullptr) {
-    SetWebGpuProvider(*quick_gelu);
+  if (activation_node != nullptr) {
+    SetWebGpuProvider(*activation_node);
   }
   SetWebGpuProvider(final_mul);
 }
@@ -354,6 +377,22 @@ void BuildMatMulNBitsMlpSimplifiedQuickGeluWebGpuPattern(ModelTestBuilder& build
 void BuildMatMulNBitsMlpSkipQuickGeluWebGpuPattern(ModelTestBuilder& builder) {
   BuildMatMulNBitsMlpWebGpuPatternImpl(builder, NormAnchorKind::kSkipSimplified, SkipOutputKind::kNone,
                                        BiasKind::kWithBias, ActivationShape::kQuickGelu);
+}
+
+void BuildMatMulNBitsMlpSimplifiedGeluWebGpuPattern(ModelTestBuilder& builder) {
+  BuildMatMulNBitsMlpWebGpuPatternImpl(builder, NormAnchorKind::kSimplified, SkipOutputKind::kNone,
+                                       BiasKind::kWithBias, ActivationShape::kGelu);
+}
+
+void BuildMatMulNBitsMlpSkipGeluWebGpuPattern(ModelTestBuilder& builder) {
+  BuildMatMulNBitsMlpWebGpuPatternImpl(builder, NormAnchorKind::kSkipSimplified, SkipOutputKind::kNone,
+                                       BiasKind::kWithBias, ActivationShape::kGelu);
+}
+
+void BuildMatMulNBitsMlpSkipGeluTanhApproxWebGpuPattern(ModelTestBuilder& builder) {
+  BuildMatMulNBitsMlpWebGpuPatternImpl(builder, NormAnchorKind::kSkipSimplified, SkipOutputKind::kNone,
+                                       BiasKind::kWithBias, ActivationShape::kGelu, SkipNormVariant::kDefault,
+                                       false, false, false, /*gelu_tanh_approximation=*/true);
 }
 
 void BuildQLoRAMlpActive(ModelTestBuilder& builder) {
@@ -718,6 +757,90 @@ TEST_F(GraphTransformationTests, MatMulNBitsMlpFusionMatchesUnfusedSkipQuickGelu
       5e-3,
       std::make_unique<MatMulNBitsMlpFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
       []() { return DefaultWebGpuExecutionProvider(); });
+}
+
+TEST_F(GraphTransformationTests, MatMulNBitsMlpFusionFusesSimplifiedGeluWebGpuPattern) {
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      BuildMatMulNBitsMlpSimplifiedGeluWebGpuPattern,
+      21,
+      *logger_,
+      std::make_unique<MatMulNBitsMlpFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2,
+      1,
+      nullptr,
+      CheckMatMulNBitsMlpSimplifiedGeluFusedGraph));
+}
+
+TEST_F(GraphTransformationTests, MatMulNBitsMlpFusionFusesSkipGeluWebGpuPattern) {
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      BuildMatMulNBitsMlpSkipGeluWebGpuPattern,
+      21,
+      *logger_,
+      std::make_unique<MatMulNBitsMlpFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2,
+      1,
+      nullptr,
+      CheckMatMulNBitsMlpSkipGeluFusedGraph));
+}
+
+TEST_F(GraphTransformationTests, MatMulNBitsMlpFusionMatchesUnfusedSimplifiedGeluWebGpuResults) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU EP unavailable in this build.";
+  }
+
+  auto check_transformed_graph = [](InferenceSessionWrapper& session) {
+    ASSERT_STATUS_OK(CheckMatMulNBitsMlpSimplifiedGeluFusedGraph(session.GetGraph()));
+  };
+
+  // Both sides evaluate the same erf polynomial (the unfused baseline runs the
+  // standalone WebGPU Gelu kernel), but the fused decode kernel computes the
+  // activation in f32 accumulators while the baseline computes in f16 element
+  // type, so allow fp16-level rounding differences.
+  RunWebGpuFusionTransformerTest(
+      BuildMatMulNBitsMlpSimplifiedGeluWebGpuPattern,
+      check_transformed_graph,
+      TransformerLevel::Level1,
+      TransformerLevel::Level2,
+      21,
+      5e-3,
+      5e-3,
+      std::make_unique<MatMulNBitsMlpFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      []() { return DefaultWebGpuExecutionProvider(); });
+}
+
+TEST_F(GraphTransformationTests, MatMulNBitsMlpFusionMatchesUnfusedSkipGeluWebGpuResults) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU EP unavailable in this build.";
+  }
+
+  auto check_transformed_graph = [](InferenceSessionWrapper& session) {
+    ASSERT_STATUS_OK(CheckMatMulNBitsMlpSkipGeluFusedGraph(session.GetGraph()));
+  };
+
+  RunWebGpuFusionTransformerTest(
+      BuildMatMulNBitsMlpSkipGeluWebGpuPattern,
+      check_transformed_graph,
+      TransformerLevel::Level1,
+      TransformerLevel::Level2,
+      21,
+      5e-3,
+      5e-3,
+      std::make_unique<MatMulNBitsMlpFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      []() { return DefaultWebGpuExecutionProvider(); });
+}
+
+// The fused kernel implements exact (erf-based) GELU; the tanh approximation is a
+// different function and must stay unfused, like non-1.0 QuickGelu alphas.
+TEST_F(GraphTransformationTests, MatMulNBitsMlpFusionDoesNotFuseTanhApproximatedGeluWebGpuPattern) {
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      BuildMatMulNBitsMlpSkipGeluTanhApproxWebGpuPattern,
+      21,
+      *logger_,
+      std::make_unique<MatMulNBitsMlpFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2,
+      1,
+      nullptr,
+      CheckMatMulNBitsMlpSkipPatternNotFusedGraph));
 }
 
 TEST_F(GraphTransformationTests, MatMulNBitsMlpFusionDoesNotFuseSkipWebGpuPatternWithSkipNormBiasInput) {

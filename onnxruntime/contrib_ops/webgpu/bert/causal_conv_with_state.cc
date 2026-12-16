@@ -40,8 +40,6 @@ CausalConvWithState::CausalConvWithState(const OpKernelInfo& info)
     : WebGpuKernel(info) {
   ORT_ENFORCE(info.GetAttrOrDefault<int64_t>("input_channels", 0) == 0 &&
                   info.GetAttrOrDefault<int64_t>("input_channel_offset", 0) == 0 &&
-                  info.GetAttrOrDefault<int64_t>("state_length", 0) == 0 &&
-                  info.GetAttrOrDefault<int64_t>("state_channels_last", -1) == -1 &&
                   info.GetAttrOrDefault<int64_t>("state_update_capacity", 0) == 0 &&
                   !causal_conv_with_state_helper::HasOutput(info, 2),
               "WebGPU CausalConvWithState does not support extended channel/state options (CUDA only)");
@@ -51,6 +49,11 @@ CausalConvWithState::CausalConvWithState(const OpKernelInfo& info)
   ORT_THROW_IF_ERROR(causal_conv_with_state_helper::ParseDilation(info, dilation_));
   ORT_THROW_IF_ERROR(causal_conv_with_state_helper::ParseChannelsLast(info, channels_last_));
   ORT_ENFORCE(!channels_last_ || ndim_ == 1, "channels_last requires ndim = 1");
+  state_length_attr_ = info.GetAttrOrDefault<int64_t>("state_length", 0);
+  ORT_ENFORCE(state_length_attr_ >= 0, "state_length must be non-negative");
+  state_channels_last_attr_ = info.GetAttrOrDefault<int64_t>("state_channels_last", -1);
+  ORT_ENFORCE(state_channels_last_attr_ >= -1 && state_channels_last_attr_ <= 1,
+              "state_channels_last must be -1, 0, or 1");
   ORT_ENFORCE(info.GetAttrOrDefault<int64_t>("state_window", 0) == 0,
               "WebGPU CausalConvWithState does not support state_window > 0 (CUDA EP only)");
 }
@@ -76,6 +79,7 @@ Status CausalConvWithStateProgram::GenerateShaderCode(ShaderHelper& shader) cons
                              WGSL_TEMPLATE_PARAMETER(has_bias, has_bias_),
                              WGSL_TEMPLATE_PARAMETER(has_conv_state, has_conv_state_),
                              WGSL_TEMPLATE_PARAMETER(output_present_state, output_present_state_),
+                             WGSL_TEMPLATE_PARAMETER(state_channels_last, state_channels_last_),
                              WGSL_TEMPLATE_PARAMETER(use_silu, activation_ == CausalConvActivation::Silu));
 }
 
@@ -84,23 +88,29 @@ Status CausalConvUpdateStateProgram::GenerateShaderCode(ShaderHelper& shader) co
   shader.AddOutput("present_state", ShaderUsage::UseUniform);
 
   // global_idx enumerates (batch, channel) pairs. Both layouts are dense, so a (base, stride)
-  // pair per tensor covers them: channels-first walks a contiguous row, channels-last strides by
-  // `channels`.
+  // pair per tensor covers them: channels-last walks a contiguous row, channels-first strides by
+  // `channels`. The input follows the activation layout; the state may use its own layout.
   shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.update_size");
-  if (channels_last_) {
+  shader.MainFunctionBody()
+      << "  let batch_idx = global_idx / uniforms.channels;\n"
+         "  let channel_idx = global_idx % uniforms.channels;\n";
+  if (input_channels_last_) {
     shader.MainFunctionBody()
-        << "  let batch_idx = global_idx / uniforms.channels;\n"
-           "  let channel_idx = global_idx % uniforms.channels;\n"
-           "  let base_state = batch_idx * uniforms.channels * uniforms.state_length + channel_idx;\n"
-           "  let state_stride = uniforms.channels;\n"
-           "  let base_input = batch_idx * uniforms.channels * uniforms.input_length + channel_idx;\n"
+        << "  let base_input = batch_idx * uniforms.channels * uniforms.input_length + channel_idx;\n"
            "  let input_stride = uniforms.channels;\n";
   } else {
     shader.MainFunctionBody()
-        << "  let base_state = global_idx * uniforms.state_length;\n"
-           "  let state_stride = 1u;\n"
-           "  let base_input = global_idx * uniforms.input_length;\n"
+        << "  let base_input = global_idx * uniforms.input_length;\n"
            "  let input_stride = 1u;\n";
+  }
+  if (state_channels_last_) {
+    shader.MainFunctionBody()
+        << "  let base_state = batch_idx * uniforms.channels * uniforms.state_length + channel_idx;\n"
+           "  let state_stride = uniforms.channels;\n";
+  } else {
+    shader.MainFunctionBody()
+        << "  let base_state = global_idx * uniforms.state_length;\n"
+           "  let state_stride = 1u;\n";
   }
 
   shader.MainFunctionBody()
@@ -152,10 +162,16 @@ Status CausalConvWithState::ComputeInternal(ComputeContext& context) const {
   const int64_t channels = channels_last_ ? input_shape.SizeFromDimension(2) : input_shape[1];
   const int64_t input_length = channels_last_ ? input_shape[1] : input_shape[2];
   const int64_t kernel_size = weight_shape[2];
-  const int64_t state_length = (kernel_size - 1) * dilation_;
+  const int64_t receptive_field = (kernel_size - 1) * dilation_;
+  // state_length_attr_ follows the CUDA kernel's semantics: 0 uses the receptive
+  // field; an explicit length must cover it, and the convolution reads the
+  // trailing history so the extra leading state positions shift the window.
+  const int64_t state_length = state_length_attr_ == 0 ? receptive_field : state_length_attr_;
 
   ORT_RETURN_IF(weight_shape[0] != channels, "Weight first dim must match input channels");
   ORT_RETURN_IF(weight_shape[1] != 1, "Weight second dim must be 1 for depthwise convolution");
+  ORT_RETURN_IF(state_length < receptive_field,
+                "state_length ", state_length, " must cover the receptive field ", receptive_field);
 
   if (bias != nullptr) {
     ORT_RETURN_IF(bias->Shape().NumDimensions() != 1, "Bias must be 1D");
@@ -163,7 +179,12 @@ Status CausalConvWithState::ComputeInternal(ComputeContext& context) const {
   }
 
   TensorShapeVector state_dims;
-  if (channels_last_) {
+  // The state layout defaults to following the activation layout; the
+  // state_channels_last attribute overrides it independently (e.g. channels-last
+  // activations with a channels-first carry state).
+  const bool state_channels_last = state_channels_last_attr_ == -1 ? channels_last_
+                                                                   : state_channels_last_attr_ != 0;
+  if (state_channels_last) {
     state_dims.push_back(batch_size);
     state_dims.push_back(state_length);
     for (size_t i = 2; i < input_shape.NumDimensions(); ++i) {
@@ -182,6 +203,8 @@ Status CausalConvWithState::ComputeInternal(ComputeContext& context) const {
 
   const bool has_bias = (bias != nullptr);
   const bool has_conv_state = (conv_state != nullptr);
+  ORT_RETURN_IF(!has_conv_state && state_length_attr_ != 0,
+                "state_length requires the conv_state input");
 
   // Allocate outputs
   // Output 0: (B, D, L)
@@ -204,12 +227,13 @@ Status CausalConvWithState::ComputeInternal(ComputeContext& context) const {
 
   // Create and run the shader program
   CausalConvWithStateProgram program{activation_, has_bias, has_conv_state, !conv_state_in_present_state,
-                                     channels_last_};
+                                     channels_last_, state_channels_last};
 
   uint32_t output_size = static_cast<uint32_t>(batch_size * channels * input_length);
 
   program.CacheHint(has_bias, has_conv_state, !conv_state_in_present_state,
-                    kernel_size, dilation_, static_cast<int>(activation_), channels_last_);
+                    kernel_size, dilation_, static_cast<int>(activation_), channels_last_,
+                    state_channels_last);
 
   program.AddInput({input, ProgramTensorMetadataDependency::Type})
       .AddInput({weight, ProgramTensorMetadataDependency::None});
@@ -238,9 +262,9 @@ Status CausalConvWithState::ComputeInternal(ComputeContext& context) const {
   ORT_RETURN_IF_ERROR(context.RunProgram(program));
 
   if (conv_state_in_present_state) {
-    CausalConvUpdateStateProgram update_state_program{channels_last_};
+    CausalConvUpdateStateProgram update_state_program{channels_last_, state_channels_last};
     const uint32_t update_size = static_cast<uint32_t>(batch_size * channels);
-    update_state_program.CacheHint(channels_last_);
+    update_state_program.CacheHint(channels_last_, state_channels_last);
     update_state_program.AddInput({input, ProgramTensorMetadataDependency::Type})
         .AddOutput({present_state, ProgramTensorMetadataDependency::None})
         .SetDispatchGroupSize((update_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)

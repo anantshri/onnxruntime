@@ -66,8 +66,12 @@ void CausalConvWithStateReference(
     int input_length,
     int kernel_size,
     const std::string& activation,
-    int dilation = 1) {
-  int state_length = (kernel_size - 1) * dilation;
+    int dilation = 1,
+    int state_length_override = 0) {
+  int state_length = state_length_override > 0 ? state_length_override : (kernel_size - 1) * dilation;
+  // An explicit state_length may exceed the receptive field; the convolution reads
+  // the trailing history, so skip the leading state positions.
+  int history_offset = state_length - (kernel_size - 1) * dilation;
   int total_virtual_length = state_length + input_length;
 
   output.resize(batch_size * channels * input_length);
@@ -92,7 +96,7 @@ void CausalConvWithStateReference(
       for (int pos = 0; pos < input_length; ++pos) {
         float acc = 0.0f;
         for (int j = 0; j < kernel_size; ++j) {
-          float val = virtual_input[pos + j * dilation];
+          float val = virtual_input[history_offset + pos + j * dilation];
           float w = weight[d * kernel_size + j];
           acc += val * w;
         }
@@ -803,6 +807,80 @@ TEST(CausalConvWithStateTest, SingleTokenDecode) {
   RunCausalConvWithStateTests(
       input_data, weight_data, &bias_data, &conv_state_data,
       batch_size, channels, input_length, kernel_size, "silu");
+}
+
+// The carry state may hold more history than the receptive field (e.g. the LFM-style
+// short-conv export keeps kernel_size positions), and its layout can differ from the
+// activation layout. Mirrors the CUDA PackedChannelsStateUpdateCapacity combination —
+// channels_last=1 activations with a channels-first state and state_length > (k-1)*dilation —
+// on the WebGPU kernel.
+static void TestChannelsLastActivationsChannelsFirstState(TensorType tensor_type, int input_length) {
+  constexpr int batch_size = 2, channels = 3, kernel_size = 3;
+  constexpr int state_length = 3;  // one more than the (kernel_size - 1) receptive field
+
+  auto webgpu = DefaultWebGpuExecutionProvider();
+  if (!webgpu) {
+    GTEST_SKIP() << "WebGPU EP is unavailable";
+  }
+
+  std::vector<float> weight_data = {
+      0.25f, 0.5f, 0.25f,
+      -0.5f, 1.0f, -0.5f,
+      0.125f, 0.25f, 0.625f};
+
+  const size_t in_size = static_cast<size_t>(batch_size) * channels * input_length;
+  std::vector<float> input_data(in_size);
+  for (size_t i = 0; i < in_size; ++i) {
+    input_data[i] = static_cast<float>(static_cast<int>(i % 11) - 5) / 8.0f;
+  }
+  std::vector<float> conv_state_data(batch_size * channels * state_length);
+  for (size_t i = 0; i < conv_state_data.size(); ++i) {
+    conv_state_data[i] = static_cast<float>(static_cast<int>(i % 7) - 3) / 4.0f;
+  }
+
+  std::vector<float> expected_output, expected_state;
+  CausalConvWithStateReference(input_data, weight_data, /*bias=*/nullptr, &conv_state_data,
+                               expected_output, expected_state,
+                               batch_size, channels, input_length, kernel_size,
+                               "none", /*dilation=*/1, state_length);
+
+  // Activations are channels-last; the state stays channels-first.
+  const std::vector<float> input_cl = ToChannelsLast(input_data, batch_size, channels, input_length);
+  const std::vector<float> output_cl = ToChannelsLast(expected_output, batch_size, channels, input_length);
+
+  OpTester test("CausalConvWithState", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<int64_t>("channels_last", 1);
+  test.AddAttribute<int64_t>("state_channels_last", 0);
+  test.AddAttribute<int64_t>("state_length", state_length);
+  test.AddAttribute<std::string>("activation", "none");
+  if (tensor_type == TensorType::kFloat) {
+    test.AddInput<float>("input", {batch_size, input_length, channels}, input_cl);
+    test.AddInput<float>("weight", {channels, 1, kernel_size}, weight_data);
+    test.AddOptionalInputEdge<float>();  // bias
+    test.AddInput<float>("past_state", {batch_size, channels, state_length}, conv_state_data);
+    test.AddOutput<float>("output", {batch_size, input_length, channels}, output_cl);
+    test.AddOutput<float>("present_state", {batch_size, channels, state_length}, expected_state);
+  } else {
+    test.AddInput<MLFloat16>("input", {batch_size, input_length, channels}, ToFloat16(input_cl));
+    test.AddInput<MLFloat16>("weight", {channels, 1, kernel_size}, ToFloat16(weight_data));
+    test.AddOptionalInputEdge<MLFloat16>();
+    test.AddInput<MLFloat16>("past_state", {batch_size, channels, state_length}, ToFloat16(conv_state_data));
+    test.AddOutput<MLFloat16>("output", {batch_size, input_length, channels}, ToFloat16(output_cl));
+    test.AddOutput<MLFloat16>("present_state", {batch_size, channels, state_length}, ToFloat16(expected_state));
+  }
+  test.SetOutputAbsErr("output", 0.01f);
+  test.SetOutputAbsErr("present_state", 0.01f);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(std::move(webgpu));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+}
+
+TEST(CausalConvWithStateTest, ChannelsLastActivationsWithChannelsFirstLongState) {
+  for (int input_length : {1, 4}) {
+    TestChannelsLastActivationsChannelsFirstState(TensorType::kFloat, input_length);
+    TestChannelsLastActivationsChannelsFirstState(TensorType::kFloat16, input_length);
+  }
 }
 
 TEST(CausalConvWithStateTest, SingleTokenDecodeMultiBatch) {

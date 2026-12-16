@@ -19,7 +19,8 @@
 #param k_unroll_tiles
 // Gate activation applied between gate and up projections.
 // Mirrors MlpActivationKind in matmul_nbits_mlp.h:
-//   0 = SiLU (only value currently supported)
+//   0 = SiLU
+//   1 = GELU (erf-based, evaluated in f32)
 // New activations are added by extending the enum, the EmitGateActivationExpr
 // helper, the fusion matcher, and the activation block below.
 #param activation_kind
@@ -43,6 +44,20 @@ var<workgroup> gate_inter_results : array<array<acc_element_t, tile_size_k_vec +
 var<workgroup> up_inter_results : array<array<acc_element_t, tile_size_k_vec + 1>, tile_size>;
 
 const default_zero_point = output_element_t(8);
+
+#if activation_kind == 1
+// erf(v) via the Abramowitz & Stegun 7.1.26 rational approximation, evaluated in f32.
+// Matches EmitErfVDefinition in matmul_nbits_mlp.cc and ErfImpl in
+// core/providers/webgpu/math/unary_elementwise_ops.h so the fused and unfused GELU
+// evaluate the same polynomial.
+fn erf_v(v_in: acc_element_t) -> acc_element_t {
+  let v = f32(v_in);
+  let absv = abs(v);
+  let t = 1.0 / (1.0 + 0.3275911 * absv);
+  let y = 1.0 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-absv * absv);
+  return acc_element_t(sign(v) * y);
+}
+#endif
 
 fn load_merged_input(input_offset: u32) -> input_a_value_t {
 #if has_skip_input
@@ -269,6 +284,9 @@ $MAIN {
       // SiLU(x) = x * sigmoid(x). New activations are added with additional
       // `#elif activation_kind == N` blocks (must match MlpActivationKind).
       let activated_value = gate_output_value * (one / (one + exp(-gate_output_value)));
+#elif activation_kind == 1
+      // GELU(x) = 0.5 * x * (1 + erf(x / sqrt(2))).
+      let activated_value = acc_element_t(0.5) * gate_output_value * (one + erf_v(gate_output_value * acc_element_t(0.7071067811865475)));
 #endif
       // Downcast to the output element type only at the final store.
       output.setByOffset(output_idx, output_element_t(activated_value * up_output_value));

@@ -60,6 +60,7 @@
 #include "core/optimizer/matmul_add_fusion.h"
 #include "core/optimizer/multi_head_attention_fusion.h"
 #include "core/optimizer/group_query_attention_pre_norm_fusion.h"
+#include "core/optimizer/causal_conv_with_state_fusion.h"
 #include "core/optimizer/matmul_nbits_qkv_fusion.h"
 #include "core/optimizer/matmul_nbits_mlp_fusion.h"
 #include "core/optimizer/matmul_nbits_qlora_fusion.h"
@@ -285,6 +286,17 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       }
       transformers.emplace_back(std::make_unique<ConstantSharing>(no_limit_empty_ep_list, excluded_initializers));
       transformers.emplace_back(std::make_unique<CommonSubexpressionElimination>());
+
+      // The short-conv fusion must run before EP partitioning: the WebGPU layout
+      // transformation (applied during partitioning) rewrites depthwise Conv nodes into
+      // the internal NHWC representation, which this fusion's pattern no longer matches.
+      // At Level1 the nodes are not EP-assigned yet, which the fusion accepts.
+#if !defined(DISABLE_CONTRIB_OPS)
+      if (WebGpuEpHasContribKernel(execution_providers, "CausalConvWithState", logger)) {
+        transformers.emplace_back(std::make_unique<CausalConvWithStateFusion>(
+            InlinedHashSet<std::string_view>{onnxruntime::kWebGpuExecutionProvider}));
+      }
+#endif
 
       const bool disable_qdq_constant_folding =
           session_options.config_options.GetConfigOrDefault(

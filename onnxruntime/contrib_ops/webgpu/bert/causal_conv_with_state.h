@@ -28,13 +28,14 @@ CausalConvActivation ParseCausalConvActivation(const std::string& activation_str
 class CausalConvWithStateProgram final : public Program<CausalConvWithStateProgram> {
  public:
   CausalConvWithStateProgram(CausalConvActivation activation, bool has_bias, bool has_conv_state,
-                             bool output_present_state, bool channels_last)
+                             bool output_present_state, bool channels_last, bool state_channels_last)
       : Program{"CausalConvWithState"},
         activation_(activation),
         has_bias_(has_bias),
         has_conv_state_(has_conv_state),
         output_present_state_(output_present_state),
-        channels_last_(channels_last) {}
+        channels_last_(channels_last),
+        state_channels_last_(state_channels_last) {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
@@ -53,12 +54,15 @@ class CausalConvWithStateProgram final : public Program<CausalConvWithStateProgr
   bool has_conv_state_;
   bool output_present_state_;
   bool channels_last_;
+  bool state_channels_last_;
 };
 
 class CausalConvUpdateStateProgram final : public Program<CausalConvUpdateStateProgram> {
  public:
-  explicit CausalConvUpdateStateProgram(bool channels_last)
-      : Program{"CausalConvUpdateState"}, channels_last_(channels_last) {}
+  CausalConvUpdateStateProgram(bool input_channels_last, bool state_channels_last)
+      : Program{"CausalConvUpdateState"},
+        input_channels_last_(input_channels_last),
+        state_channels_last_(state_channels_last) {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
@@ -69,7 +73,8 @@ class CausalConvUpdateStateProgram final : public Program<CausalConvUpdateStateP
       {"update_size", ProgramUniformVariableDataType::Uint32});
 
  private:
-  bool channels_last_;
+  bool input_channels_last_;
+  bool state_channels_last_;
 };
 
 // Kernel for CausalConvWithState
@@ -83,6 +88,8 @@ class CausalConvWithState final : public WebGpuKernel {
   int64_t ndim_;
   int dilation_;
   bool channels_last_;
+  int64_t state_length_attr_;
+  int64_t state_channels_last_attr_;
 };
 
 }  // namespace webgpu

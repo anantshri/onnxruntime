@@ -28,6 +28,10 @@ Status ParseMlpActivation(std::string_view name, MlpActivationKind* out) {
     *out = MlpActivationKind::Silu;
     return Status::OK();
   }
+  if (name == "gelu") {
+    *out = MlpActivationKind::Gelu;
+    return Status::OK();
+  }
   return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                          "MatMulNBitsMlp: activation '", name, "' is not supported.");
 }
@@ -41,15 +45,37 @@ constexpr uint32_t kFusedDecodeFastPathBlockSize = 32u;
 // the variable names produced by the inline kernel (`gate_value`) and the shader
 // template (`gate_output_value`), so callers pass the gate operand variable name.
 // Adding a new activation here is the kernel-side counterpart to extending the
-// MlpActivationKind enum.
+// MlpActivationKind enum. Each expression may reference `erf_v` when the matching
+// EmitErfV definition is present in the shader's AdditionalImplementation.
 std::string EmitGateActivationExpr(MlpActivationKind kind, std::string_view gate_var) {
   switch (kind) {
     case MlpActivationKind::Silu:
       // SiLU(x) = x * sigmoid(x)
       // MakeString avoids a GCC 14 -Warray-bounds false positive from std::string concatenation here.
       return MakeString(gate_var, " * (one / (one + exp(-", gate_var, ")))");
+    case MlpActivationKind::Gelu:
+      // GELU(x) = 0.5 * x * (1 + erf(x / sqrt(2))), matching the standalone Gelu
+      // kernel's expression in core/providers/webgpu/math/unary_elementwise_ops.h.
+      return MakeString("0.5 * ", gate_var, " * (one + erf_v(", gate_var, " * 0.7071067811865475))");
   }
   ORT_THROW("MatMulNBitsMlp: unhandled MlpActivationKind ", static_cast<uint32_t>(kind));
+}
+
+// Emits the WGSL erf function used by the GELU activation in the elementwise
+// (unfused) program, where the activation input is one vec4 value. Math runs in
+// f32. This mirrors ErfImpl() in core/providers/webgpu/math/unary_elementwise_ops.h
+// (Abramowitz & Stegun 7.1.26) so fused and unfused GELU evaluate the same
+// polynomial. The fused decode template carries its own scalar copy.
+std::string EmitErfVDefinition(std::string_view value_type) {
+  return MakeString(
+      "fn erf_v(v_in: ", value_type, ") -> ", value_type, " {\n",
+      "  let v = vec4<f32>(v_in);\n",
+      "  let absv = abs(v);\n",
+      "  let t = 1.0 / (1.0 + 0.3275911 * absv);\n",
+      "  let y = 1.0 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t",
+      " + 0.254829592) * t * exp(-absv * absv);\n",
+      "  return ", value_type, "(sign(v) * y);\n",
+      "}\n");
 }
 
 class MatMulNBitsMlpDecodeProgram final : public Program<MatMulNBitsMlpDecodeProgram> {
@@ -176,6 +202,10 @@ class MatMulNBitsMlpProgram final : public Program<MatMulNBitsMlpProgram> {
     const auto& gate = shader.AddInput("gate", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
     const auto& up = shader.AddInput("up", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
     const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+
+    if (activation_kind_ == MlpActivationKind::Gelu) {
+      shader.AdditionalImplementation() << EmitErfVDefinition("gate_value_t");
+    }
 
     shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.vec_size")
                               << "let gate_value = " << gate.GetByOffset("global_idx") << ";\n"

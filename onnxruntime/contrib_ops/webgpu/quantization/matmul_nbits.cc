@@ -374,7 +374,7 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
   // (qlora up / qlora down / lora_b) so they reach adapter-aware kernels below.
   if (!has_qlora_up && lora_b == nullptr && lora_a_transposed == nullptr &&
       CanApplyMatMulNBitsGEMV(a, N, K, block_size, nbits, has_weight_idx_indirect, override_M, context)) {
-    return ApplyMatMulNBitsGEMV(a, b, scales, zero_points, bias, N, K, weight_index, context, y);
+    return ApplyMatMulNBitsGEMV(a, b, scales, zero_points, bias, N, K, weight_index, nbits, context, y);
   }
 
   // apple|intel - Experimental dawn support for subgroup matrix matmul.
