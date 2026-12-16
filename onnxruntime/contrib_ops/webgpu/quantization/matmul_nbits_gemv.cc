@@ -77,8 +77,8 @@ class MatMulNBitsGEMVProgram final : public Program<MatMulNBitsGEMVProgram> {
   let b_base = uniforms.weight_index * uniforms.N * uniforms.blocks * ELEMS_PER_BLOCK;
   let scale_base = uniforms.weight_index * uniforms.N * uniforms.blocks;
 )";
-    // FP32 scalar accumulators: exact parity with the generic kernel's f32
-    // accumulation and no private-memory arrays.
+    // FP32 scalar accumulators regardless of output type; avoids
+    // private-memory arrays.
     for (uint32_t row = 0; row < bm_; ++row) {
       body << "  var acc" << row << " = 0.0f;\n";
     }
